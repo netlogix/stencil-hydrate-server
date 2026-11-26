@@ -31,9 +31,15 @@ export const hydrateServerOutputTarget = (outputTarget: any): OutputTargetCustom
 
       await copyFile(buildCtx.hydrateAppFilePath, join(buildDirPath, 'hydrate-app.js'))
 
+      // A default for the environment variable, so that the deployment can still override it.
+      const excludeComponents: string[] = outputTarget.excludeComponents ?? []
+      const excludeComponentsDefault = excludeComponents.length
+        ? `\nprocess.env.HYDRATE_EXCLUDE_COMPONENTS ??= ${JSON.stringify(excludeComponents.join(','))};`
+        : ''
+
       await writeFile(
         join(buildDirPath, 'index.js'),
-        `
+        `${excludeComponentsDefault}
 const {createServer} = require('./server.js');
 const {renderToString} = require('./hydrate-app.js');
 

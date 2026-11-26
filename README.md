@@ -106,21 +106,43 @@ Every setting can be passed to `createServer` or set as an environment variable,
 precedence. The generated `index.js` calls `createServer` without arguments, so in a container
 deployment the environment variables are the way in.
 
-| Option             | Environment variable         | Default   | Meaning                                                     |
-| ------------------ | ---------------------------- | --------- | ----------------------------------------------------------- |
-| `maxConcurrency`   | `HYDRATE_CONCURRENCY`        | `2`       | Renders allowed to run at the same time                     |
-| `maxQueue`         | `HYDRATE_MAX_QUEUE`          | `32`      | Requests allowed to wait for a slot, then `503`             |
-| `queueWaitTimeout` | `HYDRATE_QUEUE_WAIT_TIMEOUT` | `1000`    | Milliseconds a request may wait for a slot, then `503`      |
-| `hydrateTimeout`   | `HYDRATE_TIMEOUT`            | `3500`    | Milliseconds a single render may take (Stencil's `timeout`) |
-| `requestTimeout`   | `HYDRATE_REQUEST_TIMEOUT`    | `5000`    | Milliseconds a client may take to send the whole request    |
-| `headersTimeout`   | `HYDRATE_HEADERS_TIMEOUT`    | `5000`    | Milliseconds a client may take to send the headers          |
-| `maxBodySize`      | `HYDRATE_MAX_BODY_SIZE`      | `2097152` | Largest accepted request body in bytes, then `413`          |
+| Option              | Environment variable         | Default   | Meaning                                                     |
+| ------------------- | ---------------------------- | --------- | ----------------------------------------------------------- |
+| `maxConcurrency`    | `HYDRATE_CONCURRENCY`        | `2`       | Renders allowed to run at the same time                     |
+| `maxQueue`          | `HYDRATE_MAX_QUEUE`          | `32`      | Requests allowed to wait for a slot, then `503`             |
+| `queueWaitTimeout`  | `HYDRATE_QUEUE_WAIT_TIMEOUT` | `1000`    | Milliseconds a request may wait for a slot, then `503`      |
+| `hydrateTimeout`    | `HYDRATE_TIMEOUT`            | `3500`    | Milliseconds a single render may take (Stencil's `timeout`) |
+| `requestTimeout`    | `HYDRATE_REQUEST_TIMEOUT`    | `5000`    | Milliseconds a client may take to send the whole request    |
+| `headersTimeout`    | `HYDRATE_HEADERS_TIMEOUT`    | `5000`    | Milliseconds a client may take to send the headers          |
+| `maxBodySize`       | `HYDRATE_MAX_BODY_SIZE`      | `2097152` | Largest accepted request body in bytes, then `413`          |
+| `excludeComponents` | `HYDRATE_EXCLUDE_COMPONENTS` | `[]`      | Component tags not rendered on the server, comma separated  |
 
 A request takes its place before its body is read, not only once it waits for a render slot. So at
 most `HYDRATE_CONCURRENCY + HYDRATE_MAX_QUEUE` requests are uploading, waiting or rendering at the
 same time, and buffered bodies stay below that many times `HYDRATE_MAX_BODY_SIZE`. Any further
 request is answered with `503` before its body is read and counted as `too_many_requests`. A slow
 upload holds its place for at most `HYDRATE_REQUEST_TIMEOUT`.
+
+### Excluding components from server side rendering
+
+Stencil renders every component it knows during `renderToString`, which gets expensive on pages with
+hundreds of components. Tags listed in `excludeComponents` are passed to Stencil's
+`excludeComponents` hydrate option: they stay plain, unrendered elements in the response and are
+rendered by the client as usual. Good candidates are wrappers that only render a `<slot>` and
+interactive widgets whose markup is not needed before the client takes over.
+
+Set the list in `stencil.config.ts`, so it ships with the generated server:
+
+```typescript
+hydrateServerOutputTarget({
+  dir: 'dist/hydrate-server',
+  excludeComponents: ['my-wrapper', 'my-dropdown']
+})
+```
+
+The generated `index.js` uses this list only as the default for `HYDRATE_EXCLUDE_COMPONENTS`, so a
+deployment can still override it, for example `HYDRATE_EXCLUDE_COMPONENTS=my-wrapper,my-dropdown`.
+Setting the variable to an empty value renders every component on the server again.
 
 ### Picking the timeouts
 

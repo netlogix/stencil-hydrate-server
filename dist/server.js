@@ -30,7 +30,8 @@ const DEFAULT_SERVER_OPTIONS = {
   hydrateTimeout: 3500,
   requestTimeout: 5e3,
   headersTimeout: 5e3,
-  maxBodySize: 2 * 1024 * 1024
+  maxBodySize: 2 * 1024 * 1024,
+  excludeComponents: []
 };
 const ENV_VARIABLE_NAMES = {
   maxConcurrency: "HYDRATE_CONCURRENCY",
@@ -39,7 +40,8 @@ const ENV_VARIABLE_NAMES = {
   hydrateTimeout: "HYDRATE_TIMEOUT",
   requestTimeout: "HYDRATE_REQUEST_TIMEOUT",
   headersTimeout: "HYDRATE_HEADERS_TIMEOUT",
-  maxBodySize: "HYDRATE_MAX_BODY_SIZE"
+  maxBodySize: "HYDRATE_MAX_BODY_SIZE",
+  excludeComponents: "HYDRATE_EXCLUDE_COMPONENTS"
 };
 const MINIMUM_VALUES = {
   maxConcurrency: 1,
@@ -50,7 +52,7 @@ const MINIMUM_VALUES = {
   headersTimeout: 0,
   maxBodySize: 1
 };
-const OPTION_NAMES = Object.keys(DEFAULT_SERVER_OPTIONS);
+const OPTION_NAMES = Object.keys(MINIMUM_VALUES);
 const isUsable = (value, minimum) => typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= minimum;
 const resolveServerOptions = (options = {}, env = process.env) => {
   const warnings = [];
@@ -81,6 +83,19 @@ const resolveServerOptions = (options = {}, env = process.env) => {
     warnings.push(
       `${envName} must be an integer >= ${minimum}, got ${JSON.stringify(fromEnv)}; using ${resolved[name]}`
     );
+  }
+  const excludeComponents = options.excludeComponents;
+  const excludeComponentsFromEnv = env[ENV_VARIABLE_NAMES.excludeComponents];
+  if (excludeComponents !== void 0) {
+    if (Array.isArray(excludeComponents) && excludeComponents.every((tag) => typeof tag === "string")) {
+      resolved.excludeComponents = excludeComponents;
+    } else {
+      warnings.push(
+        `option "excludeComponents" must be an array of strings, got ${JSON.stringify(excludeComponents)}; using []`
+      );
+    }
+  } else if (excludeComponentsFromEnv !== void 0) {
+    resolved.excludeComponents = excludeComponentsFromEnv.split(",").map((tag) => tag.trim()).filter((tag) => tag !== "");
   }
   warnings.push(...validateServerOptions(resolved));
   return { options: resolved, warnings };
@@ -541,6 +556,7 @@ const createServer = (renderToString, serverOptions = {}) => {
           url,
           runtimeLogging: true,
           timeout: options.hydrateTimeout,
+          excludeComponents: options.excludeComponents,
           beforeHydrate: (document) => {
             document.body.setAttribute("data-nlx-ssr-labels", JSON.stringify(labels));
             document.body.setAttribute("data-nlx-ssr-settings", JSON.stringify(settings));

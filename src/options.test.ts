@@ -43,9 +43,46 @@ describe('resolveServerOptions', () => {
       hydrateTimeout: 3000,
       requestTimeout: 7000,
       headersTimeout: 4000,
-      maxBodySize: 1024
+      maxBodySize: 1024,
+      excludeComponents: []
     })
     expect(warnings).toEqual([])
+  })
+
+  it('renders every component on the server by default', () => {
+    expect(resolveServerOptions({}, {}).options.excludeComponents).toEqual([])
+  })
+
+  it('reads excluded components as a comma separated list, ignoring spaces and empty entries', () => {
+    const {options, warnings} = resolveServerOptions(
+      {},
+      {[ENV_VARIABLE_NAMES.excludeComponents]: ' my-button, ,my-wrapper ,,'}
+    )
+
+    expect(options.excludeComponents).toEqual(['my-button', 'my-wrapper'])
+    expect(warnings).toEqual([])
+  })
+
+  it('excludes nothing for an empty environment variable', () => {
+    const {options} = resolveServerOptions({}, {[ENV_VARIABLE_NAMES.excludeComponents]: ''})
+
+    expect(options.excludeComponents).toEqual([])
+  })
+
+  it('lets explicitly excluded components win over the environment', () => {
+    const {options} = resolveServerOptions(
+      {excludeComponents: ['my-button']},
+      {[ENV_VARIABLE_NAMES.excludeComponents]: 'my-wrapper'}
+    )
+
+    expect(options.excludeComponents).toEqual(['my-button'])
+  })
+
+  it('warns and excludes nothing for excluded components that are not a list of strings', () => {
+    const {options, warnings} = resolveServerOptions({excludeComponents: 'my-button' as any}, {})
+
+    expect(options.excludeComponents).toEqual([])
+    expect(warnings).toEqual([expect.stringContaining('excludeComponents')])
   })
 
   it('lets explicit options win over the environment', () => {
