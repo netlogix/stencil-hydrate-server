@@ -4,3 +4,5 @@
 .prettierignore
 .prettierrc.json
 tsconfig.json
+test
+.dockerignore

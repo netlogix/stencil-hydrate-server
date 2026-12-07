@@ -1,0 +1,4 @@
+dist
+.stencil
+src/components.d.ts
+node_modules
