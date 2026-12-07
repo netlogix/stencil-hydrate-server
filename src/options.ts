@@ -23,6 +23,12 @@ export interface ServerOptions {
   headersTimeout?: number
   /** Maximum accepted request body size in bytes. Larger bodies are answered with 413. */
   maxBodySize?: number
+  /**
+   * Tag names of components that Stencil leaves unrendered on the server, passed to Stencil as
+   * `excludeComponents`. They stay plain elements in the response and are rendered by the client.
+   * The environment variable takes a comma separated list.
+   */
+  excludeComponents?: string[]
 }
 
 export type ResolvedServerOptions = Required<ServerOptions>
@@ -34,7 +40,8 @@ export const DEFAULT_SERVER_OPTIONS: ResolvedServerOptions = {
   hydrateTimeout: 3500,
   requestTimeout: 5000,
   headersTimeout: 5000,
-  maxBodySize: 2 * 1024 * 1024
+  maxBodySize: 2 * 1024 * 1024,
+  excludeComponents: []
 }
 
 export const ENV_VARIABLE_NAMES: Record<keyof ServerOptions, string> = {
@@ -44,10 +51,13 @@ export const ENV_VARIABLE_NAMES: Record<keyof ServerOptions, string> = {
   hydrateTimeout: 'HYDRATE_TIMEOUT',
   requestTimeout: 'HYDRATE_REQUEST_TIMEOUT',
   headersTimeout: 'HYDRATE_HEADERS_TIMEOUT',
-  maxBodySize: 'HYDRATE_MAX_BODY_SIZE'
+  maxBodySize: 'HYDRATE_MAX_BODY_SIZE',
+  excludeComponents: 'HYDRATE_EXCLUDE_COMPONENTS'
 }
 
-const MINIMUM_VALUES: Record<keyof ServerOptions, number> = {
+type IntegerOption = Exclude<keyof ServerOptions, 'excludeComponents'>
+
+const MINIMUM_VALUES: Record<IntegerOption, number> = {
   maxConcurrency: 1,
   maxQueue: 0,
   queueWaitTimeout: 0,
@@ -57,7 +67,7 @@ const MINIMUM_VALUES: Record<keyof ServerOptions, number> = {
   maxBodySize: 1
 }
 
-const OPTION_NAMES = Object.keys(DEFAULT_SERVER_OPTIONS) as Array<keyof ServerOptions>
+const OPTION_NAMES = Object.keys(MINIMUM_VALUES) as IntegerOption[]
 
 export interface OptionResolution {
   options: ResolvedServerOptions
@@ -112,6 +122,24 @@ export const resolveServerOptions = (
     warnings.push(
       `${envName} must be an integer >= ${minimum}, got ${JSON.stringify(fromEnv)}; using ${resolved[name]}`
     )
+  }
+
+  const excludeComponents = options.excludeComponents
+  const excludeComponentsFromEnv = env[ENV_VARIABLE_NAMES.excludeComponents]
+
+  if (excludeComponents !== undefined) {
+    if (Array.isArray(excludeComponents) && excludeComponents.every(tag => typeof tag === 'string')) {
+      resolved.excludeComponents = excludeComponents
+    } else {
+      warnings.push(
+        `option "excludeComponents" must be an array of strings, got ${JSON.stringify(excludeComponents)}; using []`
+      )
+    }
+  } else if (excludeComponentsFromEnv !== undefined) {
+    resolved.excludeComponents = excludeComponentsFromEnv
+      .split(',')
+      .map(tag => tag.trim())
+      .filter(tag => tag !== '')
   }
 
   warnings.push(...validateServerOptions(resolved))

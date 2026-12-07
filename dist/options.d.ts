@@ -23,6 +23,12 @@ export interface ServerOptions {
     headersTimeout?: number;
     /** Maximum accepted request body size in bytes. Larger bodies are answered with 413. */
     maxBodySize?: number;
+    /**
+     * Tag names of components that Stencil leaves unrendered on the server, passed to Stencil as
+     * `excludeComponents`. They stay plain elements in the response and are rendered by the client.
+     * The environment variable takes a comma separated list.
+     */
+    excludeComponents?: string[];
 }
 export type ResolvedServerOptions = Required<ServerOptions>;
 export declare const DEFAULT_SERVER_OPTIONS: ResolvedServerOptions;

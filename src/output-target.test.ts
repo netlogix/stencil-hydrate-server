@@ -70,6 +70,7 @@ describe('hydrateServerOutputTarget', () => {
     expect(indexContent).toContain("require('./server.js')")
     expect(indexContent).toContain("require('./hydrate-app.js')")
     expect(indexContent).toContain('process.env.PORT || 80')
+    expect(indexContent).not.toContain('HYDRATE_EXCLUDE_COMPONENTS')
 
     expect(mocks.rollup).toHaveBeenCalledWith(
       expect.objectContaining({input: join(buildDirPath, 'index.js'), treeshake: false})
@@ -78,6 +79,24 @@ describe('hydrateServerOutputTarget', () => {
     const outputFilePath = join('/project/dist-server', 'index.js')
     expect(generateMock).toHaveBeenCalledWith({file: outputFilePath, format: 'cjs'})
     expect(writeFileCompiler).toHaveBeenCalledWith(outputFilePath, 'BUNDLED_CODE', {immediateWrite: true})
+  })
+
+  it('writes excluded components as a default the environment variable can override', async () => {
+    mocks.rollup.mockResolvedValue({generate: vi.fn().mockResolvedValue({output: [{code: 'X'}]})})
+    const compilerCtx: any = {fs: {writeFile: vi.fn().mockResolvedValue(undefined)}}
+    const buildCtx: any = {
+      hydrateAppFilePath: '/project/.stencil/hydrate/index.js',
+      config: {cacheDir: '/project/.cache', rootDir: '/project'}
+    }
+    const outputTarget = hydrateServerOutputTarget({
+      dir: '/project/dist-server',
+      excludeComponents: ['my-button', 'my-wrapper']
+    })
+
+    await outputTarget.generator({} as any, compilerCtx, buildCtx, {} as any)
+
+    const [, indexContent] = mocks.writeFile.mock.calls[0] as [string, string]
+    expect(indexContent).toContain('process.env.HYDRATE_EXCLUDE_COMPONENTS ??= "my-button,my-wrapper";')
   })
 
   it('falls back to <rootDir>/.stencil when config.cacheDir is not set', async () => {
