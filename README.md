@@ -331,7 +331,8 @@ components:
 `scripts/docker-loadtest.sh` builds the fixture app with this checkout into an image
 (`test/Dockerfile`), runs it with `--cpus=2 --memory=500m` and `HYDRATE_CONCURRENCY=2`, and drives it
 with [k6](https://k6.io) (`test/loadtest.k6.js`) at more parallel renders than it has workers while
-polling `/healthz`. It fails unless `/healthz` never fails and answers within 500 ms at p99, no render
+polling `/healthz`. A third of the pages take about 340 ms of CPU each to render
+(`fixture-heavy`), the kind of render that used to block `/healthz`. It fails unless `/healthz` never fails and answers within 500 ms at p99, no render
 answer takes longer than 5 seconds, the container is neither OOM killed nor restarted and stays
 healthy, and its peak memory stays below the limit. `--baseline` repeats the test against 2.0.0 for
 comparison. Reports end up in `test/.loadtest/`.
