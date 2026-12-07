@@ -6,7 +6,10 @@
  * without options, so in a container deployment the environment variables are the way in.
  */
 export interface ServerOptions {
-    /** Maximum number of `renderToString` calls running at the same time. */
+    /**
+     * Number of render workers. Each worker renders one request at a time, so this is also the
+     * maximum number of renders running at the same time.
+     */
     maxConcurrency?: number;
     /** Maximum number of requests allowed to wait for a render slot. */
     maxQueue?: number;
@@ -29,9 +32,28 @@ export interface ServerOptions {
      * The environment variable takes a comma separated list.
      */
     excludeComponents?: string[];
+    /** Renders after which a worker is replaced by a fresh one, 0 to never replace it for that reason. */
+    workerMaxRenders?: number;
+    /**
+     * Old generation heap limit per worker in MB. A worker that exceeds it dies on its own and is
+     * replaced, instead of taking the whole process down. Derived from the container's memory limit
+     * when not set, see `deriveWorkerMaxHeapMb`.
+     */
+    workerMaxHeapMb?: number;
+    /**
+     * Whether Stencil strips CSS rules that match nothing in the rendered page. Turning it off saves
+     * CPU per render at the cost of larger responses. The environment variable takes `false` or `0`.
+     */
+    removeUnusedStyles?: boolean;
 }
 export type ResolvedServerOptions = Required<ServerOptions>;
 export declare const DEFAULT_SERVER_OPTIONS: ResolvedServerOptions;
+/** Memory kept back for the main thread and each worker's memory outside its old generation heap. */
+export declare const MAIN_THREAD_RESERVE_MB = 64;
+/** Share of a worker's part of the memory limit given to its old generation heap. */
+export declare const WORKER_HEAP_SHARE = 0.75;
+/** Below this heap limit per worker the configured concurrency most likely does not fit. */
+export declare const MINIMUM_WORKER_HEAP_MB = 192;
 export declare const ENV_VARIABLE_NAMES: Record<keyof ServerOptions, string>;
 export interface OptionResolution {
     options: ResolvedServerOptions;
@@ -43,7 +65,21 @@ export interface OptionResolution {
  * Warnings are returned rather than logged so that this module stays free of side effects and
  * the caller can route them through its own logging.
  */
-export declare const resolveServerOptions: (options?: ServerOptions, env?: Record<string, string | undefined>) => OptionResolution;
+export declare const resolveServerOptions: (options?: ServerOptions, env?: Record<string, string | undefined>, 
+/** The container's memory limit in bytes, see `detectMemoryLimit`. */
+memoryLimit?: number) => OptionResolution;
+/**
+ * The memory limit of the container (cgroup), or `undefined` without one. Depending on platform
+ * and Node version "no limit" comes back as 0, as `undefined` or as a huge number, so anything not
+ * below the machine's memory counts as no limit.
+ */
+export declare const detectMemoryLimit: () => number | undefined;
+/**
+ * Splits the memory limit between the workers. `maxOldGenerationSizeMb` only caps the old
+ * generation heap, while a worker also needs young generation, code space and buffers, so each
+ * worker's heap gets only a share of its part.
+ */
+export declare const deriveWorkerMaxHeapMb: (memoryLimit: number, workers: number) => number;
 /**
  * Checks that the options are consistent with each other and corrects them where they are not.
  *

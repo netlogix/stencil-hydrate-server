@@ -1,8 +1,10 @@
 'use strict';
 
 var http = require('http');
-var mockDoc = require('@stencil/core/mock-doc');
+var os = require('os');
 var perf_hooks = require('perf_hooks');
+var worker_threads = require('worker_threads');
+var mockDoc = require('@stencil/core/mock-doc');
 
 function _interopNamespaceDefault(e) {
   var n = Object.create(null);
@@ -31,8 +33,14 @@ const DEFAULT_SERVER_OPTIONS = {
   requestTimeout: 5e3,
   headersTimeout: 5e3,
   maxBodySize: 2 * 1024 * 1024,
-  excludeComponents: []
+  excludeComponents: [],
+  workerMaxRenders: 500,
+  workerMaxHeapMb: 512,
+  removeUnusedStyles: true
 };
+const MAIN_THREAD_RESERVE_MB = 64;
+const WORKER_HEAP_SHARE = 0.75;
+const MINIMUM_WORKER_HEAP_MB = 192;
 const ENV_VARIABLE_NAMES = {
   maxConcurrency: "HYDRATE_CONCURRENCY",
   maxQueue: "HYDRATE_MAX_QUEUE",
@@ -41,7 +49,10 @@ const ENV_VARIABLE_NAMES = {
   requestTimeout: "HYDRATE_REQUEST_TIMEOUT",
   headersTimeout: "HYDRATE_HEADERS_TIMEOUT",
   maxBodySize: "HYDRATE_MAX_BODY_SIZE",
-  excludeComponents: "HYDRATE_EXCLUDE_COMPONENTS"
+  excludeComponents: "HYDRATE_EXCLUDE_COMPONENTS",
+  workerMaxRenders: "HYDRATE_WORKER_MAX_RENDERS",
+  workerMaxHeapMb: "HYDRATE_WORKER_MAX_HEAP_MB",
+  removeUnusedStyles: "HYDRATE_REMOVE_UNUSED_STYLES"
 };
 const MINIMUM_VALUES = {
   maxConcurrency: 1,
@@ -50,13 +61,16 @@ const MINIMUM_VALUES = {
   hydrateTimeout: 1,
   requestTimeout: 0,
   headersTimeout: 0,
-  maxBodySize: 1
+  maxBodySize: 1,
+  workerMaxRenders: 0,
+  workerMaxHeapMb: 16
 };
 const OPTION_NAMES = Object.keys(MINIMUM_VALUES);
 const isUsable = (value, minimum) => typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= minimum;
-const resolveServerOptions = (options = {}, env = process.env) => {
+const resolveServerOptions = (options = {}, env = process.env, memoryLimit) => {
   const warnings = [];
   const resolved = { ...DEFAULT_SERVER_OPTIONS };
+  const heapLimitGiven = options.workerMaxHeapMb !== void 0 || (env[ENV_VARIABLE_NAMES.workerMaxHeapMb] ?? "").trim() !== "";
   for (const name of OPTION_NAMES) {
     const minimum = MINIMUM_VALUES[name];
     const envName = ENV_VARIABLE_NAMES[name];
@@ -97,9 +111,45 @@ const resolveServerOptions = (options = {}, env = process.env) => {
   } else if (excludeComponentsFromEnv !== void 0) {
     resolved.excludeComponents = excludeComponentsFromEnv.split(",").map((tag) => tag.trim()).filter((tag) => tag !== "");
   }
+  const removeUnusedStyles = options.removeUnusedStyles;
+  const removeUnusedStylesFromEnv = (env[ENV_VARIABLE_NAMES.removeUnusedStyles] ?? "").trim().toLowerCase();
+  if (removeUnusedStyles !== void 0) {
+    if (typeof removeUnusedStyles === "boolean") {
+      resolved.removeUnusedStyles = removeUnusedStyles;
+    } else {
+      warnings.push(
+        `option "removeUnusedStyles" must be a boolean, got ${JSON.stringify(removeUnusedStyles)}; using true`
+      );
+    }
+  } else if (removeUnusedStylesFromEnv !== "") {
+    if (["false", "0", "true", "1"].includes(removeUnusedStylesFromEnv)) {
+      resolved.removeUnusedStyles = removeUnusedStylesFromEnv === "true" || removeUnusedStylesFromEnv === "1";
+    } else {
+      warnings.push(
+        `${ENV_VARIABLE_NAMES.removeUnusedStyles} must be true, false, 1 or 0, got ${JSON.stringify(removeUnusedStylesFromEnv)}; using true`
+      );
+    }
+  }
+  if (!heapLimitGiven && memoryLimit !== void 0) {
+    resolved.workerMaxHeapMb = deriveWorkerMaxHeapMb(memoryLimit, resolved.maxConcurrency);
+  }
+  if (resolved.workerMaxHeapMb < MINIMUM_WORKER_HEAP_MB) {
+    warnings.push(
+      `the heap limit per worker is only ${resolved.workerMaxHeapMb}MB` + (memoryLimit !== void 0 ? ` with a memory limit of ${Math.floor(memoryLimit / MB)}MB` : "") + `; lower ${ENV_VARIABLE_NAMES.maxConcurrency} or raise the memory limit`
+    );
+  }
   warnings.push(...validateServerOptions(resolved));
   return { options: resolved, warnings };
 };
+const MB = 1024 * 1024;
+const detectMemoryLimit = () => {
+  const limit = process.constrainedMemory?.();
+  return typeof limit === "number" && limit > 0 && limit < os.totalmem() ? limit : void 0;
+};
+const deriveWorkerMaxHeapMb = (memoryLimit, workers) => Math.max(
+  MINIMUM_VALUES.workerMaxHeapMb,
+  Math.floor((memoryLimit / MB - MAIN_THREAD_RESERVE_MB) / workers * WORKER_HEAP_SHARE)
+);
 const validateServerOptions = (options) => {
   const warnings = [];
   if (options.requestTimeout > 0 && options.headersTimeout > options.requestTimeout) {
@@ -111,13 +161,13 @@ const validateServerOptions = (options) => {
   return warnings;
 };
 
-var __defProp = Object.defineProperty;
-var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
-var __publicField = (obj, key, value) => __defNormalProp(obj, key + "" , value);
+var __defProp$1 = Object.defineProperty;
+var __defNormalProp$1 = (obj, key, value) => key in obj ? __defProp$1(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
+var __publicField$1 = (obj, key, value) => __defNormalProp$1(obj, key + "" , value);
 class QueueRejectedError extends Error {
   constructor(reason) {
     super(`render slot not acquired: ${reason}`);
-    __publicField(this, "reason");
+    __publicField$1(this, "reason");
     this.name = "QueueRejectedError";
     this.reason = reason;
   }
@@ -216,6 +266,177 @@ const createSemaphore = ({ maxConcurrency, maxQueue, queueWaitTimeout }) => {
   };
 };
 
+var __defProp = Object.defineProperty;
+var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
+var __publicField = (obj, key, value) => __defNormalProp(obj, key + "" , value);
+const WORKER_STATES = ["starting", "idle", "busy", "failed"];
+const RESTART_REASONS = ["timeout", "max_renders", "crash", "startup_failure"];
+const MAX_STARTUP_FAILURES = 3;
+class WorkerRenderError extends Error {
+  constructor(reason, message) {
+    super(message);
+    __publicField(this, "reason", reason);
+    this.name = "WorkerRenderError";
+  }
+}
+const createWorkerPool = (options) => {
+  const { workerScript, size, maxRenders, maxHeapMb, hardTimeout, config, onRestart } = options;
+  const slots = Array.from({ length: size }, () => ({
+    state: "starting",
+    renders: 0,
+    startupFailures: 0,
+    recycling: false
+  }));
+  let closed = false;
+  let nextId = 1;
+  let resolveReady = () => void 0;
+  const ready = new Promise((resolve) => resolveReady = resolve);
+  const checkReady = () => {
+    if (slots.every((slot) => slot.state === "idle" || slot.state === "failed")) {
+      resolveReady();
+    }
+  };
+  const becomeIdle = (slot) => {
+    slot.state = "idle";
+    const onIdle = slot.onIdle;
+    slot.onIdle = void 0;
+    onIdle?.();
+  };
+  const spawn = (slot) => {
+    if (closed) {
+      return;
+    }
+    slot.state = "starting";
+    slot.renders = 0;
+    const worker = new worker_threads.Worker(workerScript, {
+      workerData: { config },
+      resourceLimits: { maxOldGenerationSizeMb: maxHeapMb }
+    });
+    slot.worker = worker;
+    let dead = false;
+    worker.on("message", (message) => {
+      if (message.type === "ready") {
+        slot.startupFailures = 0;
+        becomeIdle(slot);
+        checkReady();
+        return;
+      }
+      if (slot.job?.id === message.id) {
+        finish(slot, message);
+      }
+    });
+    const onDeath = (error) => {
+      if (dead) {
+        return;
+      }
+      dead = true;
+      slot.worker = void 0;
+      handleDeath(slot, error);
+    };
+    worker.on("error", onDeath);
+    worker.on("exit", () => onDeath());
+  };
+  const handleDeath = (slot, error) => {
+    const job = slot.job;
+    slot.job = void 0;
+    if (job) {
+      clearTimeout(job.timer);
+      job.reject(new WorkerRenderError(closed ? "unavailable" : "crash", error?.message ?? "worker exited"));
+    }
+    if (closed) {
+      return;
+    }
+    if (slot.recycling) {
+      slot.recycling = false;
+      spawn(slot);
+      return;
+    }
+    if (slot.state === "starting") {
+      slot.startupFailures++;
+      onRestart?.("startup_failure", error?.message);
+      if (slot.startupFailures >= MAX_STARTUP_FAILURES) {
+        slot.state = "failed";
+        slot.onIdle = void 0;
+        checkReady();
+        return;
+      }
+    } else {
+      onRestart?.("crash", error?.message);
+    }
+    spawn(slot);
+  };
+  const recycle = (slot, reason) => {
+    onRestart?.(reason);
+    slot.recycling = true;
+    slot.state = "starting";
+    void slot.worker?.terminate();
+  };
+  const finish = (slot, message) => {
+    const job = slot.job;
+    if (!job) {
+      return;
+    }
+    clearTimeout(job.timer);
+    slot.job = void 0;
+    slot.renders++;
+    if (message.type === "failed") {
+      job.reject(new Error(message.error));
+    } else {
+      job.resolve(message.outcome);
+    }
+    if (message.type === "done" && message.outcome.result === "timeout") {
+      recycle(slot, "timeout");
+    } else if (maxRenders > 0 && slot.renders >= maxRenders) {
+      recycle(slot, "max_renders");
+    } else {
+      becomeIdle(slot);
+    }
+  };
+  const run = (job, onIdle) => {
+    const slot = slots.find((candidate) => candidate.state === "idle");
+    if (closed || !slot?.worker) {
+      onIdle();
+      return Promise.reject(new WorkerRenderError("unavailable", "no render worker available"));
+    }
+    const worker = slot.worker;
+    const id = nextId++;
+    slot.state = "busy";
+    slot.onIdle = onIdle;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (slot.job?.id !== id) {
+          return;
+        }
+        slot.job = void 0;
+        reject(new WorkerRenderError("timeout", `render exceeded ${hardTimeout}ms`));
+        recycle(slot, "timeout");
+      }, hardTimeout);
+      slot.job = { id, resolve, reject, timer };
+      worker.postMessage({ id, job });
+    });
+  };
+  slots.forEach(spawn);
+  return {
+    ready,
+    run,
+    get healthy() {
+      return slots.some((slot) => slot.state !== "failed");
+    },
+    states: () => {
+      const counts = Object.fromEntries(WORKER_STATES.map((state) => [state, 0]));
+      for (const slot of slots) {
+        counts[slot.state]++;
+      }
+      return counts;
+    },
+    close: async () => {
+      closed = true;
+      resolveReady();
+      await Promise.all(slots.map((slot) => slot.worker?.terminate()));
+    }
+  };
+};
+
 const METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8";
 const RENDER_RESULTS = ["ok", "hydration_error", "timeout", "error"];
 const REJECTION_REASONS = [
@@ -245,6 +466,15 @@ const createCounter = (name, help, labelName, labelValues) => {
     }
   };
 };
+const createLabelledGauge = (name, help, labelName, read) => ({
+  collect: () => [
+    `# HELP ${name} ${help}`,
+    `# TYPE ${name} gauge`,
+    ...Object.entries(read()).map(
+      ([labelValue, value]) => `${name}{${labelName}="${escapeLabelValue(labelValue)}"} ${value}`
+    )
+  ]
+});
 const createGauge = (name, help, read) => ({
   collect: () => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${read()}`]
 });
@@ -274,7 +504,7 @@ const createHistogram = (name, help, bounds) => {
     }
   };
 };
-const createMetrics = ({ activeRenders, queueDepth }) => {
+const createMetrics = ({ activeRenders, queueDepth, workerStates }) => {
   const renders = createCounter(
     "hydrate_renders_total",
     "Total number of finished renders by outcome.",
@@ -287,9 +517,15 @@ const createMetrics = ({ activeRenders, queueDepth }) => {
     "reason",
     REJECTION_REASONS
   );
+  const workerRestarts = createCounter(
+    "hydrate_worker_restarts_total",
+    "Total number of render workers replaced, by reason.",
+    "reason",
+    RESTART_REASONS
+  );
   const renderDuration = createHistogram(
     "hydrate_render_duration_seconds",
-    "Time spent inside renderToString.",
+    "Time from handing a render to a worker until its outcome arrived.",
     RENDER_DURATION_BUCKETS
   );
   const queueWait = createHistogram(
@@ -305,12 +541,25 @@ const createMetrics = ({ activeRenders, queueDepth }) => {
   const collectables = [
     createGauge("hydrate_renders_active", "Renders currently in progress.", activeRenders),
     createGauge("hydrate_queue_depth", "Requests currently waiting for a render slot.", queueDepth),
+    createLabelledGauge("hydrate_workers", "Render workers by state.", "state", () => {
+      const states = workerStates();
+      return Object.fromEntries(WORKER_STATES.map((state) => [state, states[state] ?? 0]));
+    }),
     renders,
     rejected,
+    workerRestarts,
     renderDuration,
     queueWait,
-    createGauge("nodejs_heap_size_used_bytes", "Used heap size in bytes.", () => process.memoryUsage().heapUsed),
-    createGauge("nodejs_heap_size_total_bytes", "Total heap size in bytes.", () => process.memoryUsage().heapTotal),
+    createGauge(
+      "nodejs_heap_size_used_bytes",
+      "Used heap size of the main thread in bytes.",
+      () => process.memoryUsage().heapUsed
+    ),
+    createGauge(
+      "nodejs_heap_size_total_bytes",
+      "Total heap size of the main thread in bytes.",
+      () => process.memoryUsage().heapTotal
+    ),
     gcDuration
   ];
   let observer;
@@ -329,6 +578,7 @@ const createMetrics = ({ activeRenders, queueDepth }) => {
     countRejected: (reason) => rejected.increment(reason),
     observeQueueWait: (seconds) => queueWait.observe(seconds),
     observeRenderDuration: (seconds) => renderDuration.observe(seconds),
+    countWorkerRestart: (reason) => workerRestarts.increment(reason),
     render: () => `${collectables.flatMap((collectable) => collectable.collect()).join("\n")}
 `,
     close: () => {
@@ -338,6 +588,110 @@ const createMetrics = ({ activeRenders, queueDepth }) => {
   };
 };
 
+const renderPage = async (renderToString, job, config) => {
+  const { body, url, labels, settings } = job;
+  const convertedBody = convertHtmlSpecialitiesToComments(body);
+  const startedAt = Date.now();
+  const results = await renderToString(convertedBody, {
+    prettyHtml: false,
+    url,
+    runtimeLogging: true,
+    timeout: config.hydrateTimeout,
+    excludeComponents: config.excludeComponents,
+    removeUnusedStyles: config.removeUnusedStyles,
+    beforeHydrate: (document) => {
+      document.body.setAttribute("data-nlx-ssr-labels", JSON.stringify(labels));
+      document.body.setAttribute("data-nlx-ssr-settings", JSON.stringify(settings));
+    },
+    afterHydrate: (document) => {
+      document.body.removeAttribute("data-nlx-ssr-labels");
+      document.body.removeAttribute("data-nlx-ssr-settings");
+    }
+  });
+  const renderMs = Date.now() - startedAt;
+  const outcome = {
+    result: "ok",
+    buildId: results?.buildId,
+    httpStatus: results?.httpStatus,
+    diagnostics: results?.diagnostics,
+    renderMs
+  };
+  const exceededTimeout = hasExceededTimeout(results);
+  if (exceededTimeout || results.httpStatus !== 200) {
+    outcome.result = exceededTimeout || renderMs >= config.hydrateTimeout ? "timeout" : "hydration_error";
+    return outcome;
+  }
+  outcome.html = convertCommentsToHtmlSpecialities(
+    isCompleteHtmlDocument(convertedBody) ? results.html ?? "" : extractFragments(results.html ?? "", !hasMetaCharsetTag(convertedBody))
+  );
+  return outcome;
+};
+const hasExceededTimeout = (results) => results.diagnostics?.some((diagnostic) => diagnostic.messageText?.startsWith("Hydrate exceeded timeout")) ?? false;
+const esiIncludeRegex = /<esi:include\s+src="([^"]*)"\s*\/?>/g;
+const nbspRegex = /&nbsp;/g;
+const esiIncludeCommentRegex = /<!-- ESI include: "([^"]*)" -->/g;
+const nbspCommentRegex = /<!-- nlx-ssr-nbsp -->/g;
+const convertHtmlSpecialitiesToComments = (html) => {
+  return html.replace(esiIncludeRegex, '<!-- ESI include: "$1" -->').replace(nbspRegex, "<!-- nlx-ssr-nbsp -->");
+};
+const convertCommentsToHtmlSpecialities = (html) => {
+  return html.replace(esiIncludeCommentRegex, '<esi:include src="$1" />').replace(nbspCommentRegex, "&nbsp;");
+};
+const isCompleteHtmlDocument = (html) => {
+  return /<html\b[^>]*>/i.test(html) && /<head\b[^>]*>/i.test(html) && /<body\b[^>]*>/i.test(html);
+};
+const metaCharsetRegex = /<meta\s[^>]*charset\s*=\s*["']?[^"'\s/>]+["']?[^>]*>/i;
+const hasMetaCharsetTag = (html) => {
+  return metaCharsetRegex.test(html);
+};
+const extractFragments = (html, removeMetaCharsetTag) => {
+  const headStart = html.indexOf("<head");
+  const headOpenEnd = html.indexOf(">", headStart) + 1;
+  const headClose = html.indexOf("</head><body", headOpenEnd);
+  const bodyOpenEnd = html.indexOf(">", headClose + "</head><body".length) + 1;
+  const bodyClose = html.lastIndexOf("</body>");
+  if (headStart < 0 || headOpenEnd <= 0 || headClose < 0 || bodyOpenEnd <= 0 || bodyClose < bodyOpenEnd || html.includes("shadowrootmode")) {
+    return extractFragmentsByParsing(html, removeMetaCharsetTag);
+  }
+  let head = html.slice(headOpenEnd, headClose);
+  if (removeMetaCharsetTag) {
+    head = head.replace('<meta charset="utf-8">', "");
+  }
+  return head + html.slice(bodyOpenEnd, bodyClose);
+};
+const extractFragmentsByParsing = (html, removeMetaCharsetTag) => {
+  const document = mockDoc.parseHtmlToDocument(html);
+  const headElement = document.querySelector("head");
+  if (removeMetaCharsetTag && headElement) {
+    const metaCharset = headElement.querySelector('meta[charset="utf-8"]');
+    if (metaCharset) {
+      metaCharset.remove();
+    }
+  }
+  const head = headElement ? headElement.toString() : "";
+  const body = document.querySelector("body") ? document.querySelector("body").toString() : "";
+  return head + body;
+};
+
+const runWorker = (renderToString) => {
+  if (worker_threads.parentPort === null) {
+    throw new Error("runWorker must be called inside a worker thread");
+  }
+  const port = worker_threads.parentPort;
+  const { config } = worker_threads.workerData;
+  port.on("message", async ({ id, job }) => {
+    let message;
+    try {
+      message = { type: "done", id, outcome: await renderPage(renderToString, job, config) };
+    } catch (error) {
+      message = { type: "failed", id, error: error instanceof Error ? error.message : String(error) };
+    }
+    port.postMessage(message);
+  });
+  port.postMessage({ type: "ready" });
+};
+
+const HARD_TIMEOUT_GRACE_MS = 250;
 const logfmt = function(data, prefix = "") {
   const line = [];
   for (const key in data) {
@@ -393,22 +747,47 @@ const parsePayload = (rawBody) => {
   }
   return payload;
 };
-const createServer = (renderToString, serverOptions = {}) => {
-  const { options, warnings } = resolveServerOptions(serverOptions);
+const createServer = async ({ workerScript, ...serverOptions }) => {
+  const { options, warnings } = resolveServerOptions(serverOptions, process.env, detectMemoryLimit());
   for (const warning of warnings) {
     console.log(logfmt({ time: (/* @__PURE__ */ new Date()).toJSON(), level: "warn", message: warning }));
   }
   const semaphore = createSemaphore(options);
+  const pool = createWorkerPool({
+    workerScript,
+    size: options.maxConcurrency,
+    maxRenders: options.workerMaxRenders,
+    maxHeapMb: options.workerMaxHeapMb,
+    hardTimeout: options.hydrateTimeout + HARD_TIMEOUT_GRACE_MS,
+    config: {
+      hydrateTimeout: options.hydrateTimeout,
+      excludeComponents: options.excludeComponents,
+      removeUnusedStyles: options.removeUnusedStyles
+    },
+    onRestart: (reason, error) => {
+      metrics.countWorkerRestart(reason);
+      console.log(
+        logfmt({
+          time: (/* @__PURE__ */ new Date()).toJSON(),
+          level: reason === "crash" || reason === "startup_failure" ? "error" : "info",
+          message: "Replacing render worker",
+          reason,
+          error
+        })
+      );
+    }
+  });
   const maxAdmitted = options.maxConcurrency + options.maxQueue;
   let admitted = 0;
   const metrics = createMetrics({
     activeRenders: () => semaphore.active,
-    queueDepth: () => semaphore.queued
+    queueDepth: () => semaphore.queued,
+    workerStates: () => pool.states()
   });
   const server = http__namespace.createServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/healthz") {
-      response.statusCode = 200;
-      response.write("ok");
+      response.statusCode = pool.healthy ? 200 : 503;
+      response.write(pool.healthy ? "ok" : "no render worker");
       response.end();
       return;
     }
@@ -494,7 +873,6 @@ const createServer = (renderToString, serverOptions = {}) => {
         return;
       }
       const { body, url, labels, settings } = payload;
-      const convertedBody = convertHtmlSpecialitiesToComments(body);
       let slot;
       try {
         slot = await semaphore.acquire(abortController.signal);
@@ -546,45 +924,51 @@ const createServer = (renderToString, serverOptions = {}) => {
         return;
       }
       metrics.observeQueueWait(slot.waitMs / 1e3);
-      let results;
+      let renderOutcome;
       const renderStartedAt = Date.now();
       let renderMs = 0;
       try {
         renderAttempted = true;
-        results = await renderToString(convertedBody, {
-          prettyHtml: false,
-          url,
-          runtimeLogging: true,
-          timeout: options.hydrateTimeout,
-          excludeComponents: options.excludeComponents,
-          beforeHydrate: (document) => {
-            document.body.setAttribute("data-nlx-ssr-labels", JSON.stringify(labels));
-            document.body.setAttribute("data-nlx-ssr-settings", JSON.stringify(settings));
-          },
-          afterHydrate: (document) => {
-            document.body.removeAttribute("data-nlx-ssr-labels");
-            document.body.removeAttribute("data-nlx-ssr-settings");
-          }
-        });
-      } finally {
+        renderOutcome = await pool.run({ body, url, labels, settings }, () => slot.release());
+      } catch (error) {
+        if (!(error instanceof WorkerRenderError) || error.reason !== "timeout") {
+          throw error;
+        }
         renderMs = Date.now() - renderStartedAt;
         metrics.observeRenderDuration(renderMs / 1e3);
-        slot.release();
+        outcome = "timeout";
+        console.log(
+          logfmt({
+            time: (/* @__PURE__ */ new Date()).toJSON(),
+            status: 500,
+            statusMessage: "Hydration timeout",
+            method: request.method,
+            url,
+            queueWaitMs: slot.waitMs,
+            renderMs,
+            error: error.message
+          })
+        );
+        response.statusCode = 500;
+        response.statusMessage = "Hydration timeout";
+        response.end();
+        return;
       }
+      renderMs = Date.now() - renderStartedAt;
+      metrics.observeRenderDuration(renderMs / 1e3);
       console.log(
         logfmt({
           time: (/* @__PURE__ */ new Date()).toJSON(),
-          buildId: results?.buildId,
+          buildId: renderOutcome.buildId,
           url,
-          status: results?.httpStatus,
+          status: renderOutcome.httpStatus,
           queueWaitMs: slot.waitMs,
           renderMs,
-          diagnostics: results?.diagnostics
+          diagnostics: renderOutcome.diagnostics
         })
       );
-      const exceededTimeout = hasExceededTimeout(results);
-      if (exceededTimeout || results.httpStatus !== 200) {
-        outcome = exceededTimeout || renderMs >= options.hydrateTimeout ? "timeout" : "hydration_error";
+      if (renderOutcome.result !== "ok") {
+        outcome = renderOutcome.result;
         const statusMessage = outcome === "timeout" ? "Hydration timeout" : "Hydration error";
         console.log(
           logfmt({
@@ -600,12 +984,9 @@ const createServer = (renderToString, serverOptions = {}) => {
         response.end();
         return;
       }
-      const resultHtmlDocumentString = convertCommentsToHtmlSpecialities(
-        isCompleteHtmlDocument(convertedBody) ? results.html ?? "" : extractFragments(results.html ?? "", !hasMetaCharsetTag(convertedBody))
-      );
       outcome = "ok";
       response.writeHead(200, { "Content-Type": "text/html" });
-      response.write(resultHtmlDocumentString);
+      response.write(renderOutcome.html ?? "");
       response.end();
     } catch (error) {
       if (!renderAttempted && abortController.signal.aborted) {
@@ -643,39 +1024,14 @@ const createServer = (renderToString, serverOptions = {}) => {
   });
   server.requestTimeout = options.requestTimeout;
   server.headersTimeout = options.headersTimeout;
-  server.on("close", () => metrics.close());
+  server.on("close", () => {
+    metrics.close();
+    void pool.close();
+  });
+  await pool.ready;
   return server;
 };
-const hasExceededTimeout = (results) => results.diagnostics?.some((diagnostic) => diagnostic.messageText?.startsWith("Hydrate exceeded timeout")) ?? false;
-const esiIncludeRegex = /<esi:include\s+src="([^"]*)"\s*\/?>/g;
-const nbspRegex = /&nbsp;/g;
-const esiIncludeCommentRegex = /<!-- ESI include: "([^"]*)" -->/g;
-const nbspCommentRegex = /<!-- nlx-ssr-nbsp -->/g;
-const convertHtmlSpecialitiesToComments = (html) => {
-  return html.replace(esiIncludeRegex, '<!-- ESI include: "$1" -->').replace(nbspRegex, "<!-- nlx-ssr-nbsp -->");
-};
-const convertCommentsToHtmlSpecialities = (html) => {
-  return html.replace(esiIncludeCommentRegex, '<esi:include src="$1" />').replace(nbspCommentRegex, "&nbsp;");
-};
-const isCompleteHtmlDocument = (html) => {
-  return /<html\b[^>]*>/i.test(html) && /<head\b[^>]*>/i.test(html) && /<body\b[^>]*>/i.test(html);
-};
-const metaCharsetRegex = /<meta\s[^>]*charset\s*=\s*["']?[^"'\s/>]+["']?[^>]*>/i;
-const hasMetaCharsetTag = (html) => {
-  return metaCharsetRegex.test(html);
-};
-const extractFragments = (html, removeMetaCharsetTag) => {
-  const document = mockDoc.parseHtmlToDocument(html);
-  const headElement = document.querySelector("head");
-  if (removeMetaCharsetTag && headElement) {
-    const metaCharset = headElement.querySelector('meta[charset="utf-8"]');
-    if (metaCharset) {
-      metaCharset.remove();
-    }
-  }
-  const head = headElement ? headElement.toString() : "";
-  const body = document.querySelector("body") ? document.querySelector("body").toString() : "";
-  return head + body;
-};
 
+exports.HARD_TIMEOUT_GRACE_MS = HARD_TIMEOUT_GRACE_MS;
 exports.createServer = createServer;
+exports.runWorker = runWorker;
