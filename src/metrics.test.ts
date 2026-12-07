@@ -1,8 +1,10 @@
 import {describe, it, expect, vi} from 'vitest'
 import {createMetrics, METRICS_CONTENT_TYPE, REJECTION_REASONS, RENDER_RESULTS} from './metrics'
 
+const workerStates = {starting: 0, idle: 2, busy: 0, failed: 0}
+
 const build = (activeRenders = 0, queueDepth = 0) =>
-  createMetrics({activeRenders: () => activeRenders, queueDepth: () => queueDepth})
+  createMetrics({activeRenders: () => activeRenders, queueDepth: () => queueDepth, workerStates: () => workerStates})
 
 const lineFor = (output: string, prefix: string) =>
   output.split('\n').find(line => line.startsWith(prefix) && !line.startsWith('#'))
@@ -59,7 +61,7 @@ describe('createMetrics', () => {
 
   it('reads the gauges from the live sources on every scrape', () => {
     let active = 0
-    const metrics = createMetrics({activeRenders: () => active, queueDepth: () => 7})
+    const metrics = createMetrics({activeRenders: () => active, queueDepth: () => 7, workerStates: () => workerStates})
 
     expect(lineFor(metrics.render(), 'hydrate_renders_active')).toBe('hydrate_renders_active 0')
 
@@ -129,7 +131,11 @@ describe('createMetrics', () => {
 
     try {
       const {createMetrics: createMetricsWithMockedObserver} = await import('./metrics')
-      const metrics = createMetricsWithMockedObserver({activeRenders: () => 0, queueDepth: () => 0})
+      const metrics = createMetricsWithMockedObserver({
+        activeRenders: () => 0,
+        queueDepth: () => 0,
+        workerStates: () => workerStates
+      })
 
       expect(observe).toHaveBeenCalledWith({entryTypes: ['gc']})
 
@@ -156,5 +162,20 @@ describe('createMetrics', () => {
     metrics.close()
 
     expect(() => metrics.close()).not.toThrow()
+  })
+})
+
+describe('worker metrics', () => {
+  it('reports workers by state and pre-registers every restart reason at zero', () => {
+    const metrics = build()
+    metrics.countWorkerRestart('timeout')
+    const output = metrics.render()
+
+    expect(output).toContain('hydrate_workers{state="idle"} 2')
+    expect(output).toContain('hydrate_workers{state="failed"} 0')
+    expect(output).toContain('hydrate_worker_restarts_total{reason="timeout"} 1')
+    expect(output).toContain('hydrate_worker_restarts_total{reason="crash"} 0')
+
+    metrics.close()
   })
 })

@@ -1,4 +1,5 @@
 import {PerformanceObserver} from 'perf_hooks'
+import {RESTART_REASONS, WORKER_STATES, type RestartReason, type WorkerState} from './worker-pool'
 
 export const METRICS_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8'
 
@@ -56,6 +57,21 @@ const createCounter = (name: string, help: string, labelName: string, labelValue
   }
 }
 
+const createLabelledGauge = (
+  name: string,
+  help: string,
+  labelName: string,
+  read: () => Record<string, number>
+): Collectable => ({
+  collect: () => [
+    `# HELP ${name} ${help}`,
+    `# TYPE ${name} gauge`,
+    ...Object.entries(read()).map(
+      ([labelValue, value]) => `${name}{${labelName}="${escapeLabelValue(labelValue)}"} ${value}`
+    )
+  ]
+})
+
 const createGauge = (name: string, help: string, read: () => number): Collectable => ({
   collect: () => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, `${name} ${read()}`]
 })
@@ -101,6 +117,7 @@ export interface Metrics {
   countRejected: (reason: RejectionReason) => void
   observeQueueWait: (seconds: number) => void
   observeRenderDuration: (seconds: number) => void
+  countWorkerRestart: (reason: RestartReason) => void
   /** Renders the current values in the Prometheus text exposition format. */
   render: () => string
   /** Stops background collection. Called when the server closes. */
@@ -110,9 +127,10 @@ export interface Metrics {
 export interface MetricSources {
   activeRenders: () => number
   queueDepth: () => number
+  workerStates: () => Record<WorkerState, number>
 }
 
-export const createMetrics = ({activeRenders, queueDepth}: MetricSources): Metrics => {
+export const createMetrics = ({activeRenders, queueDepth, workerStates}: MetricSources): Metrics => {
   const renders = createCounter(
     'hydrate_renders_total',
     'Total number of finished renders by outcome.',
@@ -127,9 +145,16 @@ export const createMetrics = ({activeRenders, queueDepth}: MetricSources): Metri
     REJECTION_REASONS
   )
 
+  const workerRestarts = createCounter(
+    'hydrate_worker_restarts_total',
+    'Total number of render workers replaced, by reason.',
+    'reason',
+    RESTART_REASONS
+  )
+
   const renderDuration = createHistogram(
     'hydrate_render_duration_seconds',
-    'Time spent inside renderToString.',
+    'Time from handing a render to a worker until its outcome arrived.',
     RENDER_DURATION_BUCKETS
   )
 
@@ -140,9 +165,8 @@ export const createMetrics = ({activeRenders, queueDepth}: MetricSources): Metri
   )
 
   /**
-   * Garbage collection pause time. This is the leading indicator for the failure mode this
-   * server guards against: once retained memory approaches the heap limit, major collections
-   * start dominating the single thread long before the process actually runs out of memory.
+   * Garbage collection pause time of the main thread. Renders run in workers, whose collections do
+   * not show up here: a worker running out of heap shows up as a restart with reason `crash`.
    */
   const gcDuration = createHistogram(
     'nodejs_gc_duration_seconds',
@@ -153,12 +177,25 @@ export const createMetrics = ({activeRenders, queueDepth}: MetricSources): Metri
   const collectables: Collectable[] = [
     createGauge('hydrate_renders_active', 'Renders currently in progress.', activeRenders),
     createGauge('hydrate_queue_depth', 'Requests currently waiting for a render slot.', queueDepth),
+    createLabelledGauge('hydrate_workers', 'Render workers by state.', 'state', () => {
+      const states = workerStates()
+      return Object.fromEntries(WORKER_STATES.map(state => [state, states[state] ?? 0]))
+    }),
     renders,
     rejected,
+    workerRestarts,
     renderDuration,
     queueWait,
-    createGauge('nodejs_heap_size_used_bytes', 'Used heap size in bytes.', () => process.memoryUsage().heapUsed),
-    createGauge('nodejs_heap_size_total_bytes', 'Total heap size in bytes.', () => process.memoryUsage().heapTotal),
+    createGauge(
+      'nodejs_heap_size_used_bytes',
+      'Used heap size of the main thread in bytes.',
+      () => process.memoryUsage().heapUsed
+    ),
+    createGauge(
+      'nodejs_heap_size_total_bytes',
+      'Total heap size of the main thread in bytes.',
+      () => process.memoryUsage().heapTotal
+    ),
     gcDuration
   ]
 
@@ -180,6 +217,7 @@ export const createMetrics = ({activeRenders, queueDepth}: MetricSources): Metri
     countRejected: reason => rejected.increment(reason),
     observeQueueWait: seconds => queueWait.observe(seconds),
     observeRenderDuration: seconds => renderDuration.observe(seconds),
+    countWorkerRestart: reason => workerRestarts.increment(reason),
     render: () => `${collectables.flatMap(collectable => collectable.collect()).join('\n')}\n`,
     close: () => {
       observer?.disconnect()

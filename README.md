@@ -56,22 +56,37 @@ Check these for your deployment:
 - `HYDRATE_QUEUE_WAIT_TIMEOUT` plus `HYDRATE_TIMEOUT` against your caller's timeout, see
   [Picking the timeouts](#picking-the-timeouts).
 
-## Render concurrency
+## Render workers
 
-Since version 2.0.0 the generated server renders **at most two pages at a time by default** and
-queues the rest. Previously it started a render for every incoming request immediately. Two slots
-let a render that waits on backend requests overlap with another one while keeping peak memory
-bounded. Check the default against your container's memory limit, see
-[Deployment recommendations](#deployment-recommendations).
+The generated server renders in **worker threads**, by default two (`HYDRATE_CONCURRENCY`). Each
+worker loads the hydrate app once and renders one page at a time; requests beyond that are queued.
+The main thread only receives requests, queues them and answers `/healthz` and `/metrics`, so those
+stay responsive while every worker is busy with a CPU bound render. Before, a running render
+blocked the one thread that also had to answer the healthcheck, and an orchestrator that restarts
+unhealthy containers killed busy containers in the middle of a traffic spike.
 
-The reason is how Stencil's hydrate app works: `renderToString` re-evaluates the entire hydrate
-bundle on every call, so each concurrent render holds a full copy of your app plus its parsed
-document. Rendering itself is single threaded, so running renders in parallel does not make the
-CPU bound part any faster — it only multiplies peak memory. Roughly:
+Workers use one CPU core each, so more workers only render more pages per second if the container
+gets more cores. They do not make a single render cheaper; see [Render cost](#render-cost) for that.
+
+Memory is the price. Stencil's `renderToString` re-evaluates the entire hydrate bundle on every
+call, so each running render holds a full copy of your app plus its parsed document, and every
+worker additionally needs its own JavaScript heap with the hydrate app loaded. Roughly:
 
 ```
-peak memory ~= baseline + concurrent renders x bundle copy
+peak memory ~= main thread + workers x (worker baseline + bundle copy per render)
 ```
+
+Each worker has its own heap limit (`HYDRATE_WORKER_MAX_HEAP_MB`, derived from the container's
+memory limit unless set). A worker that runs out of it dies on its own: its request is answered
+with `500` and the worker is replaced, instead of the whole container running out of memory.
+Workers are also replaced after a render that ran into the timeout (see
+[Renders that exceed the timeout](#renders-that-exceed-the-timeout)) and after
+`HYDRATE_WORKER_MAX_RENDERS` renders, which frees anything a worker kept in memory. A worker is
+started again only after the old one is gone, so there are never more copies of the app in memory
+than workers. While it starts, its slot stays taken.
+
+The server starts listening only once every worker has loaded the hydrate app, so give the
+container's healthcheck a start period that covers that.
 
 For a mid-sized shop frontend a bundle copy is easily 100 MB or more, which is why 30 parallel
 requests could take a container from a few hundred megabytes to several gigabytes and end in
@@ -92,8 +107,10 @@ That is the load shedding working as intended: a request that cannot get a rende
 time out on the caller. Make sure your caller falls back to the un-hydrated HTML in that case —
 the client side runtime will hydrate it anyway, so the page is slower but intact.
 
-If 503s are too frequent, raise `HYDRATE_CONCURRENCY`. Renders that wait on backend requests leave
-the CPU idle, so a value of 2 to 4 often buys throughput at a predictable memory cost. Measure it:
+If 503s are too frequent, first make renders cheaper, see [Render cost](#render-cost). Then raise
+`HYDRATE_CONCURRENCY` if the container has a CPU core and the memory for another worker. Renders
+that wait on backend requests leave their worker's core idle, so more workers than cores can still
+pay off. Measure it:
 
 ```bash
 node scripts/loadtest.mjs --url http://localhost:8080 --requests 300 --sequential
@@ -103,19 +120,28 @@ node scripts/loadtest.mjs --url http://localhost:8080 --requests 300 --concurren
 ## Configuration
 
 Every setting can be passed to `createServer` or set as an environment variable, in that order of
-precedence. The generated `index.js` calls `createServer` without arguments, so in a container
-deployment the environment variables are the way in.
+precedence. The generated `index.js` calls `createServer` with nothing but its worker script, so in
+a container deployment the environment variables are the way in.
 
-| Option              | Environment variable         | Default   | Meaning                                                     |
-| ------------------- | ---------------------------- | --------- | ----------------------------------------------------------- |
-| `maxConcurrency`    | `HYDRATE_CONCURRENCY`        | `2`       | Renders allowed to run at the same time                     |
-| `maxQueue`          | `HYDRATE_MAX_QUEUE`          | `32`      | Requests allowed to wait for a slot, then `503`             |
-| `queueWaitTimeout`  | `HYDRATE_QUEUE_WAIT_TIMEOUT` | `1000`    | Milliseconds a request may wait for a slot, then `503`      |
-| `hydrateTimeout`    | `HYDRATE_TIMEOUT`            | `3500`    | Milliseconds a single render may take (Stencil's `timeout`) |
-| `requestTimeout`    | `HYDRATE_REQUEST_TIMEOUT`    | `5000`    | Milliseconds a client may take to send the whole request    |
-| `headersTimeout`    | `HYDRATE_HEADERS_TIMEOUT`    | `5000`    | Milliseconds a client may take to send the headers          |
-| `maxBodySize`       | `HYDRATE_MAX_BODY_SIZE`      | `2097152` | Largest accepted request body in bytes, then `413`          |
-| `excludeComponents` | `HYDRATE_EXCLUDE_COMPONENTS` | `[]`      | Component tags not rendered on the server, comma separated  |
+| Option               | Environment variable           | Default   | Meaning                                                     |
+| -------------------- | ------------------------------ | --------- | ----------------------------------------------------------- |
+| `maxConcurrency`     | `HYDRATE_CONCURRENCY`          | `2`       | Render workers, so renders running at the same time         |
+| `maxQueue`           | `HYDRATE_MAX_QUEUE`            | `32`      | Requests allowed to wait for a slot, then `503`             |
+| `queueWaitTimeout`   | `HYDRATE_QUEUE_WAIT_TIMEOUT`   | `1000`    | Milliseconds a request may wait for a slot, then `503`      |
+| `hydrateTimeout`     | `HYDRATE_TIMEOUT`              | `3500`    | Milliseconds a single render may take (Stencil's `timeout`) |
+| `requestTimeout`     | `HYDRATE_REQUEST_TIMEOUT`      | `5000`    | Milliseconds a client may take to send the whole request    |
+| `headersTimeout`     | `HYDRATE_HEADERS_TIMEOUT`      | `5000`    | Milliseconds a client may take to send the headers          |
+| `maxBodySize`        | `HYDRATE_MAX_BODY_SIZE`        | `2097152` | Largest accepted request body in bytes, then `413`          |
+| `excludeComponents`  | `HYDRATE_EXCLUDE_COMPONENTS`   | `[]`      | Component tags not rendered on the server, comma separated  |
+| `workerMaxRenders`   | `HYDRATE_WORKER_MAX_RENDERS`   | `500`     | Renders after which a worker is replaced, `0` for never     |
+| `workerMaxHeapMb`    | `HYDRATE_WORKER_MAX_HEAP_MB`   | derived   | Heap limit per worker in MB, see below                      |
+| `removeUnusedStyles` | `HYDRATE_REMOVE_UNUSED_STYLES` | `true`    | Strip CSS rules that match nothing, `false` saves CPU       |
+
+Without `HYDRATE_WORKER_MAX_HEAP_MB` the heap limit per worker is derived from the container's
+memory limit: 64 MB are kept back for the main thread, the rest is split between the workers, and
+each worker's heap gets 75 % of its part, because a worker also needs memory outside its old
+generation heap. Without a memory limit it is 512 MB. If that leaves a worker less than 192 MB, a
+warning is logged at startup: the configured `HYDRATE_CONCURRENCY` most likely does not fit.
 
 A request takes its place before its body is read, not only once it waits for a render slot. So at
 most `HYDRATE_CONCURRENCY + HYDRATE_MAX_QUEUE` requests are uploading, waiting or rendering at the
@@ -170,33 +196,33 @@ lowered to it with a warning at startup.
 
 ## Deployment recommendations
 
-- **Memory limit and concurrency.** Measure the baseline and the memory per concurrent render
-  with `scripts/loadtest.mjs`, then pick `HYDRATE_CONCURRENCY` so that
-  `baseline + HYDRATE_CONCURRENCY x memory per render` stays clearly below the container's memory
-  limit. With a baseline of about 280 MB and 130 MB per render, a 500 MB container fits exactly one
-  render at a time, so set `HYDRATE_CONCURRENCY=1` there or raise the limit for the default of 2.
-- **Tell V8 about the limit.** Without `--max-old-space-size`, V8 does not know about the container
-  limit and collects garbage too late. Set it somewhat below the limit, e.g.
-  `NODE_OPTIONS=--max-old-space-size=384` for a 500 MB container. If memory still runs out, the
-  process then fails fast and the container's restart policy brings it back, instead of hanging in
-  long garbage collection pauses.
-- **Healthcheck interval.** Rendering is mostly synchronous and blocks the event loop while it runs,
-  so `/healthz` cannot answer during that time. A healthcheck with a short timeout and few retries
-  (e.g. every 2 seconds with a 2 second timeout and 3 retries) can mark a busy but healthy
-  container as unhealthy. Allow for at least `HYDRATE_TIMEOUT` plus a long garbage collection pause,
-  e.g. every 5 seconds with a 3 second timeout and 3 retries.
+- **Memory limit and workers.** Measure the memory of one worker under load with
+  `scripts/loadtest.mjs`, then pick `HYDRATE_CONCURRENCY` so that
+  `main thread + HYDRATE_CONCURRENCY x memory per worker` stays clearly below the container's
+  memory limit. The main thread needs well below 100 MB. If the startup warning about the heap
+  limit per worker shows up, lower `HYDRATE_CONCURRENCY` or raise the limit.
+- **CPU.** One worker uses at most one core. Give the container as many cores as workers, or more
+  workers than cores only if renders spend a lot of time waiting on backends.
+- **Heap limits.** Each worker's heap is limited by `HYDRATE_WORKER_MAX_HEAP_MB`, not by
+  `--max-old-space-size`, which only applies to the main thread. Setting `NODE_OPTIONS` is no longer
+  needed for the workers.
+- **Healthcheck.** `/healthz` is answered by the main thread, which never renders, so a short
+  timeout works, e.g. every 10 seconds with a 2 second timeout and 3 retries. The start period has
+  to cover loading the hydrate app in every worker, a few seconds for a large bundle.
 
 ## Renders that exceed the timeout
 
 When a render exceeds `HYDRATE_TIMEOUT`, Stencil closes its window while component promises may
-still be pending. `renderToString` returns, the render slot is released and the next render starts.
-What happens to the abandoned promises depends on the Stencil version your project builds its
-hydrate app with:
+still be pending. The worker that ran it is replaced afterwards, which frees whatever those
+promises still hold, whatever the Stencil version. A render that never yields to the event loop,
+for example a component stuck in a synchronous loop, never lets Stencil's timeout fire at all: such
+a render is stopped by terminating its worker 250 ms after `HYDRATE_TIMEOUT`.
+
+Within the worker, what happens to the abandoned promises until it is replaced depends on the
+Stencil version your project builds its hydrate app with:
 
 - **Before 4.45.0** they resume against the torn-down window, start throwing, and keep their copy
-  of the app in memory until they settle. If a backend hangs and every render runs into the
-  timeout, memory can still grow — more slowly than without the concurrency limit, but without a
-  bound in this server.
+  of the app in memory until they settle or the worker is replaced.
 - **From 4.45.0** ([stenciljs/core#6881](https://github.com/stenciljs/core/pull/6881)) Stencil
   aborts their in-flight `fetch()` calls and any `AbortController` they created, so they settle
   right away and release their memory. Only a promise that can neither be aborted nor ever
@@ -206,8 +232,8 @@ hydrate app with:
 mock-doc come from your project's Stencil version, not from this package, so upgrading this
 package alone does not bring the fix.
 
-Either way these renders are counted as `hydrate_renders_total{result="timeout"}`, so alert on
-that alongside the garbage collection metric below:
+Either way these renders are counted as `hydrate_renders_total{result="timeout"}` and
+`hydrate_worker_restarts_total{reason="timeout"}`, so alert on them:
 
 ```
 rate(hydrate_renders_total{result="timeout"}[5m]) > 0
@@ -215,16 +241,19 @@ rate(hydrate_renders_total{result="timeout"}[5m]) > 0
 
 ## Endpoints
 
-| Method | Path       | Purpose                         |
-| ------ | ---------- | ------------------------------- |
-| `POST` | `/`        | Hydrate the posted document     |
-| `GET`  | `/healthz` | Liveness probe, always `200 ok` |
-| `GET`  | `/metrics` | Prometheus metrics              |
+| Method | Path       | Purpose                     |
+| ------ | ---------- | --------------------------- |
+| `POST` | `/`        | Hydrate the posted document |
+| `GET`  | `/healthz` | Liveness probe              |
+| `GET`  | `/metrics` | Prometheus metrics          |
 
-`/healthz` and `/metrics` never enter the render queue, so they stay responsive while the server is
-saturated. `/healthz` deliberately does not reflect saturation — a liveness probe that fails under
-load would get the container restarted in the middle of a traffic spike. A running render does block
-the event loop, though, see [Deployment recommendations](#deployment-recommendations).
+`/healthz` and `/metrics` never enter the render queue and are answered by the main thread, which
+does not render, so they stay responsive while the server is saturated. `/healthz` deliberately does
+not reflect saturation — a liveness probe that fails under load would get the container restarted in
+the middle of a traffic spike. It answers `200 ok`, except once no worker can be started anymore:
+each worker is given up after failing to start three times in a row, for example because the
+hydrate app throws while loading. When that has happened to every worker, `/healthz` answers
+`503 no render worker`, since only a restart can help then.
 
 ## Metrics
 
@@ -238,13 +267,18 @@ the event loop, though, see [Deployment recommendations](#deployment-recommendat
 | `hydrate_requests_rejected_total{reason}` | counter   |
 | `hydrate_render_duration_seconds`         | histogram |
 | `hydrate_queue_wait_seconds`              | histogram |
+| `hydrate_workers{state}`                  | gauge     |
+| `hydrate_worker_restarts_total{reason}`   | counter   |
 | `nodejs_heap_size_used_bytes`             | gauge     |
 | `nodejs_heap_size_total_bytes`            | gauge     |
 | `nodejs_gc_duration_seconds`              | histogram |
 
 `result` is one of `ok`, `hydration_error`, `timeout`, `error`. `reason` is one of `queue_full`,
-`queue_timeout`, `too_many_requests`, `body_too_large`, `bad_request`, `client_disconnected`. The request URL is deliberately not a
-label — it would create one time series per page.
+`queue_timeout`, `too_many_requests`, `body_too_large`, `bad_request`, `client_disconnected`.
+`state` is one of `starting`, `idle`, `busy`, `failed`, and a worker restart `reason` one of
+`timeout`, `max_renders`, `crash` (died during or between renders, e.g. out of its heap limit) or
+`startup_failure`. The request URL is deliberately not a label — it would create one time series
+per page.
 
 Example scrape configuration:
 
@@ -256,13 +290,58 @@ scrape_configs:
       - targets: ['hydrate-server:8080']
 ```
 
-`nodejs_gc_duration_seconds` is the metric to alert on. When retained memory approaches the heap
-limit, major collections start dominating the single thread long before the process actually runs
-out of memory, so rising GC pause time is the earliest warning available:
+The `nodejs_*` metrics describe the main thread only. Workers running out of memory show up as
+restarts with reason `crash`, which is the metric to alert on, together with `failed` workers:
 
 ```
-rate(nodejs_gc_duration_seconds_sum[1m]) > 0.2
+increase(hydrate_worker_restarts_total{reason="crash"}[15m]) > 0
+hydrate_workers{state="failed"} > 0
 ```
+
+## Render cost
+
+Workers spread renders over cores, but a page that costs less CPU to render helps on any number of
+cores. `scripts/render-bench.mjs` measures the CPU time per render of single options against a
+built hydrate app (the fixture in `test/fixture` by default). For the fixture page, a list of 200
+components:
+
+| Variant                                    | CPU per render | Response |
+| ------------------------------------------ | -------------- | -------- |
+| current defaults                           | 14.2 ms        | 174 KB   |
+| `runtimeLogging: false`                    | 14.3 ms        | same     |
+| `removeUnusedStyles: false`                | 13.3 ms (−7 %) | +2 KB    |
+| `excludeComponents` for the list items     | 2.5 ms (−82 %) | 105 KB   |
+| second parse of a fragment response (gone) | 9.4 ms         | same     |
+
+- **Exclude components** the server does not need to render, see
+  [Excluding components](#excluding-components-from-server-side-rendering). This is the lever that
+  matters most.
+- **Fragment responses** used to be re-parsed after rendering to cut out `<head>` and `<body>`, which
+  added two thirds of a render's CPU time. They are now cut out of Stencil's serialized document
+  directly, byte for byte the same. Pages with shadow DOM components are still re-parsed: that
+  drops their declarative shadow DOM (`<template shadowrootmode>`) from fragment responses, as it
+  always has.
+- **`HYDRATE_REMOVE_UNUSED_STYLES=false`** skips matching every CSS rule against the rendered page.
+  Worth it for large stylesheets, at the cost of larger responses, so it stays opt-in.
+- `runtimeLogging` costs nothing measurable and keeps component console output in the diagnostics,
+  so it stays on.
+
+## Load test in Docker
+
+`scripts/docker-loadtest.sh` builds the fixture app with this checkout into an image
+(`test/Dockerfile`), runs it with `--cpus=2 --memory=500m` and `HYDRATE_CONCURRENCY=2`, and drives it
+with [k6](https://k6.io) (`test/loadtest.k6.js`) at more parallel renders than it has workers while
+polling `/healthz`. It fails unless `/healthz` never fails and answers within 500 ms at p99, no render
+answer takes longer than 5 seconds, the container is neither OOM killed nor restarted and stays
+healthy, and its peak memory stays below the limit. `--baseline` repeats the test against 2.0.0 for
+comparison. Reports end up in `test/.loadtest/`.
+
+```bash
+scripts/docker-loadtest.sh --baseline
+```
+
+The fixture's bundle is small, so its memory numbers say little about a real app: measure your own
+with `scripts/loadtest.mjs`.
 
 ## License
 

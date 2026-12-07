@@ -1,0 +1,8 @@
+.git
+.idea
+.claude
+node_modules
+test/fixture/dist
+test/fixture/.stencil
+test/fixture/src/components.d.ts
+test/.loadtest

@@ -1,5 +1,12 @@
 import {describe, it, expect} from 'vitest'
-import {DEFAULT_SERVER_OPTIONS, ENV_VARIABLE_NAMES, resolveServerOptions, validateServerOptions} from './options'
+import {
+  DEFAULT_SERVER_OPTIONS,
+  ENV_VARIABLE_NAMES,
+  MINIMUM_WORKER_HEAP_MB,
+  deriveWorkerMaxHeapMb,
+  resolveServerOptions,
+  validateServerOptions
+} from './options'
 
 describe('resolveServerOptions', () => {
   it('falls back to the defaults when nothing is configured', () => {
@@ -44,7 +51,10 @@ describe('resolveServerOptions', () => {
       requestTimeout: 7000,
       headersTimeout: 4000,
       maxBodySize: 1024,
-      excludeComponents: []
+      excludeComponents: [],
+      workerMaxRenders: 500,
+      workerMaxHeapMb: 512,
+      removeUnusedStyles: true
     })
     expect(warnings).toEqual([])
   })
@@ -155,5 +165,76 @@ describe('validateServerOptions', () => {
 describe('DEFAULT_SERVER_OPTIONS', () => {
   it('fits queue wait plus render budget into a 5 second caller timeout with headroom', () => {
     expect(DEFAULT_SERVER_OPTIONS.queueWaitTimeout + DEFAULT_SERVER_OPTIONS.hydrateTimeout).toBeLessThan(5000)
+  })
+})
+
+describe('worker heap limit', () => {
+  const MB = 1024 * 1024
+
+  it('keeps the fixed default without a memory limit', () => {
+    expect(resolveServerOptions({}, {}).options.workerMaxHeapMb).toBe(DEFAULT_SERVER_OPTIONS.workerMaxHeapMb)
+  })
+
+  it('splits the memory limit between the workers, after the main thread reserve', () => {
+    const {options} = resolveServerOptions({maxConcurrency: 2}, {}, 1024 * MB)
+
+    expect(options.workerMaxHeapMb).toBe(deriveWorkerMaxHeapMb(1024 * MB, 2))
+    expect(options.workerMaxHeapMb).toBeGreaterThan(MINIMUM_WORKER_HEAP_MB)
+    expect(options.workerMaxHeapMb * 2).toBeLessThan(1024)
+  })
+
+  it('gives each worker less when there are more of them', () => {
+    expect(deriveWorkerMaxHeapMb(1024 * MB, 4)).toBeLessThan(deriveWorkerMaxHeapMb(1024 * MB, 2))
+  })
+
+  it.each([
+    ['an option', {workerMaxHeapMb: 300}, {}],
+    ['the environment', {}, {[ENV_VARIABLE_NAMES.workerMaxHeapMb]: '300'}]
+  ])('lets %s override the derived limit', (_case, options, env) => {
+    expect(resolveServerOptions(options, env, 1024 * MB).options.workerMaxHeapMb).toBe(300)
+  })
+
+  it('warns when the concurrency does not fit into the memory limit', () => {
+    const {options, warnings} = resolveServerOptions({maxConcurrency: 4}, {}, 500 * MB)
+
+    expect(options.workerMaxHeapMb).toBeLessThan(MINIMUM_WORKER_HEAP_MB)
+    expect(warnings).toEqual([expect.stringContaining(ENV_VARIABLE_NAMES.maxConcurrency)])
+  })
+
+  it('reads the number of renders after which a worker is replaced, 0 included', () => {
+    expect(resolveServerOptions({}, {}).options.workerMaxRenders).toBe(500)
+    expect(resolveServerOptions({}, {[ENV_VARIABLE_NAMES.workerMaxRenders]: '0'}).options.workerMaxRenders).toBe(0)
+  })
+})
+
+describe('removeUnusedStyles', () => {
+  it('keeps Stencil removing unused styles by default', () => {
+    expect(resolveServerOptions({}, {}).options.removeUnusedStyles).toBe(true)
+  })
+
+  it.each([
+    ['false', false],
+    ['0', false],
+    ['TRUE', true],
+    ['1', true]
+  ])('reads %s from the environment', (value, expected) => {
+    const {options, warnings} = resolveServerOptions({}, {[ENV_VARIABLE_NAMES.removeUnusedStyles]: value})
+
+    expect(options.removeUnusedStyles).toBe(expected)
+    expect(warnings).toEqual([])
+  })
+
+  it('warns about and ignores anything else', () => {
+    const {options, warnings} = resolveServerOptions({}, {[ENV_VARIABLE_NAMES.removeUnusedStyles]: 'nope'})
+
+    expect(options.removeUnusedStyles).toBe(true)
+    expect(warnings).toEqual([expect.stringContaining(ENV_VARIABLE_NAMES.removeUnusedStyles)])
+  })
+
+  it('lets an option win over the environment', () => {
+    expect(
+      resolveServerOptions({removeUnusedStyles: false}, {[ENV_VARIABLE_NAMES.removeUnusedStyles]: 'true'}).options
+        .removeUnusedStyles
+    ).toBe(false)
   })
 })

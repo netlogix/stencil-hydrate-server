@@ -10911,20 +10911,31 @@ process.env.HYDRATE_EXCLUDE_COMPONENTS ??= ${JSON.stringify(excludeComponents.jo
       await promises.writeFile(
         path$2.join(buildDirPath, "index.js"),
         `${excludeComponentsDefault}
-const {createServer} = require('./server.js');
-const {renderToString} = require('./hydrate-app.js');
+const {isMainThread} = require('worker_threads');
 
-const PORT = process.env.PORT || 80;
+if (isMainThread) {
+    const {createServer} = require('./server.js');
+    const PORT = process.env.PORT || 80;
 
-createServer(renderToString).listen(PORT, (error) => {
-    if (error) throw error;
-    console.log('Hydrate server listening on', PORT);
-});`
+    createServer({workerScript: __filename}).then((server) => {
+        server.listen(PORT, (error) => {
+            if (error) throw error;
+            console.log('Hydrate server listening on', PORT);
+        });
+    });
+} else {
+    const {runWorker} = require('./server.js');
+    const {renderToString} = require('./hydrate-app.js');
+
+    runWorker(renderToString);
+}`
       );
       const rollupOptions = {
         input: path$2.join(buildDirPath, "index.js"),
         treeshake: false,
-        plugins: [commonjs(), nodeResolve()]
+        // strictRequires keeps each require where it is instead of hoisting it to the top of the
+        // bundle, so the main thread never evaluates the hydrate app
+        plugins: [commonjs({ strictRequires: true }), nodeResolve()]
       };
       const rollupBuild = await rollup.rollup(rollupOptions);
       const outputFilePath = path$2.join(outputDirPath, "index.js");
