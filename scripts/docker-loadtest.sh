@@ -100,6 +100,8 @@ run_test() {
   local idle_memory cpu_before cpu_after
   idle_memory=$(cgroup_value 'cat /sys/fs/cgroup/memory.current')
   cpu_before=$(cgroup_value "awk '\$1 == \"usage_usec\" {print \$2}' /sys/fs/cgroup/cpu.stat")
+  local throttled_before
+  throttled_before=$(cgroup_value "awk '\$1 == \"throttled_usec\" {print \$2}' /sys/fs/cgroup/cpu.stat")
 
   # Docker keeps only the last five probe results, so sample the probe state during the run
   (
@@ -120,6 +122,8 @@ run_test() {
   wait "$sampler" 2>/dev/null || true
 
   cpu_after=$(cgroup_value "awk '\$1 == \"usage_usec\" {print \$2}' /sys/fs/cgroup/cpu.stat")
+  local throttled_after
+  throttled_after=$(cgroup_value "awk '\$1 == \"throttled_usec\" {print \$2}' /sys/fs/cgroup/cpu.stat")
   local peak_memory metrics oom_killed restarts health
   peak_memory=$(cgroup_value 'cat /sys/fs/cgroup/memory.peak')
   metrics=$(docker exec hydrate-loadtest-server wget -qO- http://127.0.0.1:8080/metrics 2>/dev/null || true)
@@ -138,7 +142,9 @@ run_test() {
 
   {
     echo "label=$label image=$image"
-    echo "renders_ok=${renders_ok:-0} cpu_seconds=$cpu_seconds renders_per_cpu_second=$(awk -v r="${renders_ok:-0}" -v c="$cpu_seconds" 'BEGIN {printf "%.2f", c > 0 ? r / c : 0}')"
+    echo "renders_ok=${renders_ok:-0} cpu_seconds=$cpu_seconds renders_per_cpu_second=$(awk -v r="${renders_ok:-0}" -v c="$cpu_seconds" 'BEGIN {printf "%.2f", (c > 0) ? r / c : 0}')"
+    # time the whole container was stopped because it had used up its --cpus quota
+    echo "cpu_throttled_seconds=$(awk -v a="$throttled_before" -v b="$throttled_after" 'BEGIN {printf "%.1f", (b - a) / 1000000}')"
     echo "memory_idle_mb=$((idle_memory / 1024 / 1024)) memory_peak_mb=$((peak_memory / 1024 / 1024)) memory_limit=$MEMORY"
     echo "oom_killed=$oom_killed restarts=$restarts running=$running health=$health max_failing_probe_streak=$unhealthy_probes k6_exit=$k6_exit"
     for name in timeout max_renders crash startup_failure; do

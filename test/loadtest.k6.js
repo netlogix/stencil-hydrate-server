@@ -20,8 +20,10 @@ const renderFailed = new Counter('render_failed')
 
 const PAGES = [
   // weight, body, marker the hydrated response must contain
-  [70, '<fixture-list count="200"></fixture-list><fixture-async delay="50"></fixture-async>', 'Item 199'],
-  [20, '<fixture-list count="50"></fixture-list>', 'Item 49'],
+  // about 340 ms of CPU per render, the kind of page that blocked the event loop before workers
+  [30, '<fixture-heavy work="10000000"></fixture-heavy><fixture-list count="50"></fixture-list>', 'checksum 907196'],
+  [45, '<fixture-list count="200"></fixture-list><fixture-async delay="50"></fixture-async>', 'Item 199'],
+  [15, '<fixture-list count="50"></fixture-list>', 'Item 49'],
   [8, '<fixture-async delay="200"></fixture-async>', 'loaded'],
   [2, '<fixture-hang></fixture-hang>', null]
 ]
