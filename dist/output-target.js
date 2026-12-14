@@ -10888,8 +10888,14 @@ function commonjs(options = {}) {
 const hydrateServerOutputTarget = (outputTarget) => ({
   type: "custom",
   name: "nlx-hydrate-server",
+  // An error thrown here is reported by Stencil as a build error, unlike one in the generator.
   validate(config) {
-    return;
+    const { excludeComponents } = outputTarget;
+    if (excludeComponents !== void 0 && !(Array.isArray(excludeComponents) && excludeComponents.every((tag) => typeof tag === "string"))) {
+      throw new Error(
+        `nlx-hydrate-server: "excludeComponents" must be an array of strings, got ${JSON.stringify(excludeComponents)}`
+      );
+    }
   },
   async generator(config, compilerCtx, buildCtx) {
     if ((buildCtx.hydrateAppFilePath || "").length === 0) {
@@ -10905,9 +10911,12 @@ const hydrateServerOutputTarget = (outputTarget) => ({
       await promises.mkdir(outputDirPath, { recursive: true });
       await promises.copyFile(path$2.join(__dirname, "server.js"), path$2.join(buildDirPath, "server.js"));
       await promises.copyFile(buildCtx.hydrateAppFilePath, path$2.join(buildDirPath, "hydrate-app.js"));
+      const excludeComponents = outputTarget.excludeComponents ?? [];
+      const excludeComponentsDefault = excludeComponents.length ? `
+process.env.HYDRATE_EXCLUDE_COMPONENTS ??= ${JSON.stringify(excludeComponents.join(","))};` : "";
       await promises.writeFile(
         path$2.join(buildDirPath, "index.js"),
-        `
+        `${excludeComponentsDefault}
 const {createServer} = require('./server.js');
 const {renderToString} = require('./hydrate-app.js');
 

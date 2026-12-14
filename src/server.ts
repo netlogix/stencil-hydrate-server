@@ -301,6 +301,7 @@ export const createServer = (
           url: url,
           runtimeLogging: true,
           timeout: options.hydrateTimeout,
+          excludeComponents: options.excludeComponents,
           beforeHydrate: (document: any) => {
             document.body.setAttribute('data-nlx-ssr-labels', JSON.stringify(labels))
             document.body.setAttribute('data-nlx-ssr-settings', JSON.stringify(settings))

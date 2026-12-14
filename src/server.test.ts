@@ -346,6 +346,22 @@ describe('createServer render concurrency', () => {
     }
   })
 
+  it('passes the configured excluded components to renderToString', async () => {
+    const renderToString = vi.fn().mockResolvedValue(buildHydrateResults({html: '<p>hi</p>'}))
+    const {server, baseUrl} = await startServer(renderToString, {excludeComponents: ['my-button', 'my-wrapper']})
+
+    try {
+      await postPage(baseUrl)
+
+      expect(renderToString).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({excludeComponents: ['my-button', 'my-wrapper']})
+      )
+    } finally {
+      await stopServer(server)
+    }
+  })
+
   it('responds with 503 and Retry-After when the queue is full', async () => {
     const {renderToString, firstCall, releaseAll} = createBlockingRender()
     const {server, baseUrl} = await startServer(renderToString, {

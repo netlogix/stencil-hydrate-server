@@ -9,8 +9,17 @@ import commonjs from '@rollup/plugin-commonjs'
 export const hydrateServerOutputTarget = (outputTarget: any): OutputTargetCustom => ({
   type: 'custom',
   name: 'nlx-hydrate-server',
+  // An error thrown here is reported by Stencil as a build error, unlike one in the generator.
   validate(config: Config) {
-    return
+    const {excludeComponents} = outputTarget
+    if (
+      excludeComponents !== undefined &&
+      !(Array.isArray(excludeComponents) && excludeComponents.every((tag: unknown) => typeof tag === 'string'))
+    ) {
+      throw new Error(
+        `nlx-hydrate-server: "excludeComponents" must be an array of strings, got ${JSON.stringify(excludeComponents)}`
+      )
+    }
   },
   async generator(config: Config, compilerCtx: CompilerCtx, buildCtx: BuildCtx) {
     if ((buildCtx.hydrateAppFilePath || '').length === 0) {
@@ -31,9 +40,15 @@ export const hydrateServerOutputTarget = (outputTarget: any): OutputTargetCustom
 
       await copyFile(buildCtx.hydrateAppFilePath, join(buildDirPath, 'hydrate-app.js'))
 
+      // A default for the environment variable, so that the deployment can still override it.
+      const excludeComponents: string[] = outputTarget.excludeComponents ?? []
+      const excludeComponentsDefault = excludeComponents.length
+        ? `\nprocess.env.HYDRATE_EXCLUDE_COMPONENTS ??= ${JSON.stringify(excludeComponents.join(','))};`
+        : ''
+
       await writeFile(
         join(buildDirPath, 'index.js'),
-        `
+        `${excludeComponentsDefault}
 const {createServer} = require('./server.js');
 const {renderToString} = require('./hydrate-app.js');
 
