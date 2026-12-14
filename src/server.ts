@@ -1,11 +1,26 @@
 import * as http from 'http'
-import {parseHtmlToDocument} from '@stencil/core/mock-doc'
-import type {HydrateResults, SerializeDocumentOptions} from '@stencil/core/internal'
-import {resolveServerOptions, type ServerOptions} from './options'
+import {detectMemoryLimit, resolveServerOptions, type ServerOptions} from './options'
 import {createSemaphore, QueueRejectedError, type RenderSlot} from './semaphore'
 import {createMetrics, METRICS_CONTENT_TYPE, type RenderResult} from './metrics'
+import {createWorkerPool, WorkerRenderError} from './worker-pool'
+import type {RenderOutcome} from './render'
 
 export type {ServerOptions} from './options'
+export {runWorker} from './worker'
+
+export interface CreateServerOptions extends ServerOptions {
+  /** Script every render worker runs: it loads the hydrate app and calls `runWorker`. */
+  workerScript: string
+  /** Milliseconds a worker may take to load the hydrate app, 30 s by default. */
+  workerStartupTimeout?: number
+}
+
+/**
+ * Grace on top of the hydrate timeout before a render that never yields is stopped by terminating
+ * its worker. Stencil's timeout only covers hydration: serializing the document and cutting out
+ * the fragment come after it, and take up to about a second for a 2 MB document with 1 CPU.
+ */
+export const HARD_TIMEOUT_GRACE_MS = 1000
 
 /**
  * Based on https://github.com/csquared/node-logfmt/blob/master/lib/stringify.js with additions for nested objects
@@ -108,28 +123,75 @@ const parsePayload = (rawBody: Buffer): RenderRequest | null => {
   return payload as RenderRequest
 }
 
-export const createServer = (
-  renderToString: (html: string | any, options?: SerializeDocumentOptions) => Promise<HydrateResults>,
-  serverOptions: ServerOptions = {}
-) => {
-  const {options, warnings} = resolveServerOptions(serverOptions)
+/**
+ * Starts the render workers and resolves with the HTTP server once they have loaded the hydrate
+ * app, so that the server only starts listening when it can render.
+ *
+ * Rejects when a worker cannot be started, and emits `error` on the server when that happens
+ * later: the process should exit then, so that the container gets restarted.
+ */
+export const createServer = async ({
+  workerScript,
+  workerStartupTimeout,
+  ...serverOptions
+}: CreateServerOptions): Promise<http.Server> => {
+  const {options, warnings} = resolveServerOptions(serverOptions, process.env, detectMemoryLimit())
 
   for (const warning of warnings) {
     console.log(logfmt({time: new Date().toJSON(), level: 'warn', message: warning}))
   }
 
   const semaphore = createSemaphore(options)
+  let started = false
+  let failStartup: (error: Error) => void = () => undefined
+  const startupFailed = new Promise<never>((_, reject) => (failStartup = reject))
+  const pool = createWorkerPool({
+    workerScript,
+    size: options.maxConcurrency,
+    maxRenders: options.workerMaxRenders,
+    maxHeapMb: options.workerMaxHeapMb,
+    hardTimeout: options.hydrateTimeout + HARD_TIMEOUT_GRACE_MS,
+    startupTimeout: workerStartupTimeout,
+    config: {
+      hydrateTimeout: options.hydrateTimeout,
+      excludeComponents: options.excludeComponents,
+      removeUnusedStyles: options.removeUnusedStyles
+    },
+    onRestart: (reason, error) => {
+      metrics.countWorkerRestart(reason)
+      console.log(
+        logfmt({
+          time: new Date().toJSON(),
+          level: reason === 'crash' || reason === 'startup_failure' ? 'error' : 'info',
+          message: 'Replacing render worker',
+          reason: reason,
+          error: error
+        })
+      )
+    },
+    onGiveUp: error => {
+      console.log(logfmt({time: new Date().toJSON(), level: 'error', message: 'Giving up', error: error.message}))
+      if (started) {
+        server.emit('error', error)
+      } else {
+        failStartup(error)
+      }
+    }
+  })
   // Bodies are buffered before a request reaches the queue, so the queue alone does not bound
   // their memory. Admitting at most as many requests as there are slots plus queue entries does.
   const maxAdmitted = options.maxConcurrency + options.maxQueue
   let admitted = 0
   const metrics = createMetrics({
     activeRenders: () => semaphore.active,
-    queueDepth: () => semaphore.queued
+    queueDepth: () => semaphore.queued,
+    workerStates: () => pool.states()
   })
 
   const server = http.createServer(async (request, response) => {
     if (request.method === 'GET' && request.url === '/healthz') {
+      // Busy or restarting workers are no reason to fail a liveness probe. A worker that cannot be
+      // started anymore ends the process instead, see onGiveUp.
       response.statusCode = 200
       response.write('ok')
       response.end()
@@ -231,8 +293,6 @@ export const createServer = (
 
       const {body, url, labels, settings} = payload
 
-      const convertedBody = convertHtmlSpecialitiesToComments(body)
-
       let slot: RenderSlot
 
       try {
@@ -290,52 +350,59 @@ export const createServer = (
 
       metrics.observeQueueWait(slot.waitMs / 1000)
 
-      let results: HydrateResults
+      let renderOutcome: RenderOutcome
       const renderStartedAt = Date.now()
       let renderMs = 0
 
       try {
         renderAttempted = true
-        results = await renderToString(convertedBody, {
-          prettyHtml: false,
-          url: url,
-          runtimeLogging: true,
-          timeout: options.hydrateTimeout,
-          excludeComponents: options.excludeComponents,
-          beforeHydrate: (document: any) => {
-            document.body.setAttribute('data-nlx-ssr-labels', JSON.stringify(labels))
-            document.body.setAttribute('data-nlx-ssr-settings', JSON.stringify(settings))
-          },
-          afterHydrate: (document: any) => {
-            document.body.removeAttribute('data-nlx-ssr-labels')
-            document.body.removeAttribute('data-nlx-ssr-settings')
-          }
-        })
-      } finally {
+        // The slot is held until the worker can take the next render, including while a
+        // replacement starts, so a granted slot never waits on a worker outside the queue budget.
+        renderOutcome = await pool.run({body, url, labels, settings}, () => slot.release())
+      } catch (error) {
         renderMs = Date.now() - renderStartedAt
         metrics.observeRenderDuration(renderMs / 1000)
-        slot.release()
+
+        if (!(error instanceof WorkerRenderError) || error.reason !== 'timeout') {
+          throw error
+        }
+
+        outcome = 'timeout'
+        console.log(
+          logfmt({
+            time: new Date().toJSON(),
+            status: 500,
+            statusMessage: 'Hydration timeout',
+            method: request.method,
+            url: url,
+            queueWaitMs: slot.waitMs,
+            renderMs: renderMs,
+            error: error.message
+          })
+        )
+        response.statusCode = 500
+        response.statusMessage = 'Hydration timeout'
+        response.end()
+        return
       }
+
+      renderMs = Date.now() - renderStartedAt
+      metrics.observeRenderDuration(renderMs / 1000)
 
       console.log(
         logfmt({
           time: new Date().toJSON(),
-          buildId: results?.buildId,
+          buildId: renderOutcome.buildId,
           url: url,
-          status: results?.httpStatus,
+          status: renderOutcome.httpStatus,
           queueWaitMs: slot.waitMs,
           renderMs: renderMs,
-          diagnostics: results?.diagnostics
+          diagnostics: renderOutcome.diagnostics
         })
       )
 
-      // Stencil applies a <meta http-equiv="status"> even to a render that ran into the timeout,
-      // so the timeout diagnostic has to be checked on its own.
-      const exceededTimeout = hasExceededTimeout(results)
-
-      if (exceededTimeout || results.httpStatus !== 200) {
-        // the duration is the fallback for a Stencil version that words the diagnostic differently
-        outcome = exceededTimeout || renderMs >= options.hydrateTimeout ? 'timeout' : 'hydration_error'
+      if (renderOutcome.result !== 'ok') {
+        outcome = renderOutcome.result
         const statusMessage = outcome === 'timeout' ? 'Hydration timeout' : 'Hydration error'
         console.log(
           logfmt({
@@ -352,16 +419,10 @@ export const createServer = (
         return
       }
 
-      const resultHtmlDocumentString = convertCommentsToHtmlSpecialities(
-        isCompleteHtmlDocument(convertedBody)
-          ? (results.html ?? '')
-          : extractFragments(results.html ?? '', !hasMetaCharsetTag(convertedBody))
-      )
-
       outcome = 'ok'
 
       response.writeHead(200, {'Content-Type': 'text/html'})
-      response.write(resultHtmlDocumentString)
+      response.write(renderOutcome.html ?? '')
       response.end()
     } catch (error) {
       if (!renderAttempted && abortController.signal.aborted) {
@@ -403,58 +464,20 @@ export const createServer = (
   server.requestTimeout = options.requestTimeout
   server.headersTimeout = options.headersTimeout
 
-  server.on('close', () => metrics.close())
+  server.on('close', () => {
+    metrics.close()
+    void pool.close()
+  })
 
-  return server
-}
-
-/**
- * Stencil reports an exceeded `timeout` only as a diagnostic, not as a status of its own.
- *
- * These renders are worth telling apart: Stencil closes the window while component promises may
- * still be pending. Before Stencil 4.45.0 those keep their copy of the app in memory after the slot
- * was released; from 4.45.0 on only promises that can neither be aborted nor ever settle do.
- */
-const hasExceededTimeout = (results: HydrateResults) =>
-  results.diagnostics?.some(diagnostic => diagnostic.messageText?.startsWith('Hydrate exceeded timeout')) ?? false
-
-const esiIncludeRegex = /<esi:include\s+src="([^"]*)"\s*\/?>/g
-const nbspRegex = /&nbsp;/g
-const esiIncludeCommentRegex = /<!-- ESI include: "([^"]*)" -->/g
-const nbspCommentRegex = /<!-- nlx-ssr-nbsp -->/g
-
-const convertHtmlSpecialitiesToComments = (html: string) => {
-  return html.replace(esiIncludeRegex, '<!-- ESI include: "$1" -->').replace(nbspRegex, '<!-- nlx-ssr-nbsp -->')
-}
-
-const convertCommentsToHtmlSpecialities = (html: string) => {
-  return html.replace(esiIncludeCommentRegex, '<esi:include src="$1" />').replace(nbspCommentRegex, '&nbsp;')
-}
-
-const isCompleteHtmlDocument = (html: string) => {
-  return /<html\b[^>]*>/i.test(html) && /<head\b[^>]*>/i.test(html) && /<body\b[^>]*>/i.test(html)
-}
-
-const metaCharsetRegex = /<meta\s[^>]*charset\s*=\s*["']?[^"'\s/>]+["']?[^>]*>/i
-
-const hasMetaCharsetTag = (html: string) => {
-  return metaCharsetRegex.test(html)
-}
-
-const extractFragments = (html: string, removeMetaCharsetTag: boolean) => {
-  const document = parseHtmlToDocument(html)
-
-  const headElement = document.querySelector('head')
-
-  if (removeMetaCharsetTag && headElement) {
-    const metaCharset = headElement.querySelector('meta[charset="utf-8"]')
-    if (metaCharset) {
-      metaCharset.remove()
-    }
+  try {
+    await Promise.race([pool.ready, startupFailed])
+  } catch (error) {
+    metrics.close()
+    await pool.close()
+    throw error
   }
 
-  const head = headElement ? headElement.toString() : ''
-  const body = document.querySelector('body') ? document.querySelector('body').toString() : ''
+  started = true
 
-  return head + body
+  return server
 }

@@ -1,0 +1,8 @@
+{
+  "name": "hydrate-server-fixture",
+  "private": true,
+  "description": "Minimal Stencil app to build and load test the hydrate server, see scripts/docker-loadtest.sh",
+  "scripts": {
+    "build": "stencil build"
+  }
+}
