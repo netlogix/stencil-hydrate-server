@@ -203,6 +203,17 @@ describe('worker heap limit', () => {
     expect(resolveServerOptions(options, env, 1024 * MB).options.workerMaxHeapMb).toBe(300)
   })
 
+  it.each([
+    ['an unusable option', {workerMaxHeapMb: 'abc' as any}, {}],
+    ['an unusable environment variable', {}, {[ENV_VARIABLE_NAMES.workerMaxHeapMb]: 'abc'}],
+    ['an environment variable below the minimum', {}, {[ENV_VARIABLE_NAMES.workerMaxHeapMb]: '1'}]
+  ])('keeps the derived limit for %s', (_case, options, env) => {
+    const {options: resolved, warnings} = resolveServerOptions(options, env, 1024 * MB)
+
+    expect(resolved.workerMaxHeapMb).toBe(deriveWorkerMaxHeapMb(1024 * MB, 2))
+    expect(warnings).toHaveLength(1)
+  })
+
   it('warns when the concurrency does not fit into the memory limit', () => {
     const {options, warnings} = resolveServerOptions({maxConcurrency: 4}, {}, 500 * MB)
 

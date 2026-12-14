@@ -216,7 +216,9 @@ When a render exceeds `HYDRATE_TIMEOUT`, Stencil closes its window while compone
 still be pending. The worker that ran it is replaced afterwards, which frees whatever those
 promises still hold, whatever the Stencil version. A render that never yields to the event loop,
 for example a component stuck in a synchronous loop, never lets Stencil's timeout fire at all: such
-a render is stopped by terminating its worker 250 ms after `HYDRATE_TIMEOUT`.
+a render is stopped by terminating its worker 1 s after `HYDRATE_TIMEOUT`. The second is for the
+work that comes after Stencil's timeout, serializing the document and cutting out the fragment,
+which takes up to about a second for a 2 MB document in a container limited to 1 CPU.
 
 Within the worker, what happens to the abandoned promises until it is replaced depends on the
 Stencil version your project builds its hydrate app with:
@@ -250,10 +252,12 @@ rate(hydrate_renders_total{result="timeout"}[5m]) > 0
 `/healthz` and `/metrics` never enter the render queue and are answered by the main thread, which
 does not render, so they stay responsive while the server is saturated. `/healthz` deliberately does
 not reflect saturation — a liveness probe that fails under load would get the container restarted in
-the middle of a traffic spike. It answers `200 ok`, except once no worker can be started anymore:
-each worker is given up after failing to start three times in a row, for example because the
-hydrate app throws while loading. When that has happened to every worker, `/healthz` answers
-`503 no render worker`, since only a restart can help then.
+the middle of a traffic spike, so it always answers `200 ok`.
+
+A worker that fails to start three times in a row, for example because the hydrate app throws
+while loading or does not finish loading within 30 seconds, ends the process with exit code 1, so
+that Docker or Kubernetes restarts the container with its own backoff. Run the server with a restart
+policy (`restart: unless-stopped` in Docker Compose; Kubernetes restarts by default).
 
 ## Metrics
 
@@ -275,7 +279,7 @@ hydrate app throws while loading. When that has happened to every worker, `/heal
 
 `result` is one of `ok`, `hydration_error`, `timeout`, `error`. `reason` is one of `queue_full`,
 `queue_timeout`, `too_many_requests`, `body_too_large`, `bad_request`, `client_disconnected`.
-`state` is one of `starting`, `idle`, `busy`, `failed`, and a worker restart `reason` one of
+`state` is one of `starting`, `idle`, `busy`, and a worker restart `reason` one of
 `timeout`, `max_renders`, `crash` (died during or between renders, e.g. out of its heap limit) or
 `startup_failure`. The request URL is deliberately not a label — it would create one time series
 per page.
@@ -291,11 +295,10 @@ scrape_configs:
 ```
 
 The `nodejs_*` metrics describe the main thread only. Workers running out of memory show up as
-restarts with reason `crash`, which is the metric to alert on, together with `failed` workers:
+restarts with reason `crash`, which is the metric to alert on:
 
 ```
 increase(hydrate_worker_restarts_total{reason="crash"}[15m]) > 0
-hydrate_workers{state="failed"} > 0
 ```
 
 ## Render cost

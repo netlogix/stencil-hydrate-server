@@ -11,6 +11,8 @@ import {BroadcastChannel, threadId} from 'worker_threads'
 import {runWorker} from '../src/worker'
 
 interface FakeBehavior {
+  /** What a worker started with this behavior does while loading. */
+  startup?: 'ok' | 'throw' | 'hang'
   mode?: 'result' | 'echo' | 'block' | 'sleep' | 'spin' | 'throw' | 'exit' | 'oom'
   ms?: number
   html?: string
@@ -32,7 +34,15 @@ channel.onmessage = (event: any) => {
 
 const loadBehavior = (): FakeBehavior => JSON.parse(readFileSync(process.env.FAKE_RENDER_FILE!, 'utf8'))
 
-runWorker(async (html: string, options: any = {}) => {
+const startup = loadBehavior().startup
+
+if (startup === 'throw') {
+  throw new Error('broken bundle')
+}
+
+const start = startup === 'hang' ? () => setInterval(() => undefined, 1000) : runWorker
+
+start(async (html: string, options: any = {}) => {
   const behavior = loadBehavior()
 
   const attributes: Record<string, string> = {}

@@ -124,8 +124,11 @@ export const resolveServerOptions = (
 ): OptionResolution => {
   const warnings: string[] = []
   const resolved = {...DEFAULT_SERVER_OPTIONS}
+  // only a usable value replaces the limit derived from the memory limit
   const heapLimitGiven =
-    options.workerMaxHeapMb !== undefined || (env[ENV_VARIABLE_NAMES.workerMaxHeapMb] ?? '').trim() !== ''
+    isUsable(options.workerMaxHeapMb, MINIMUM_VALUES.workerMaxHeapMb) ||
+    (options.workerMaxHeapMb === undefined &&
+      isUsable(Number(env[ENV_VARIABLE_NAMES.workerMaxHeapMb] || NaN), MINIMUM_VALUES.workerMaxHeapMb))
 
   for (const name of OPTION_NAMES) {
     const minimum = MINIMUM_VALUES[name]

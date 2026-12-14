@@ -1,7 +1,7 @@
 import {describe, it, expect, vi} from 'vitest'
 import {createMetrics, METRICS_CONTENT_TYPE, REJECTION_REASONS, RENDER_RESULTS} from './metrics'
 
-const workerStates = {starting: 0, idle: 2, busy: 0, failed: 0}
+const workerStates = {starting: 0, idle: 2, busy: 0}
 
 const build = (activeRenders = 0, queueDepth = 0) =>
   createMetrics({activeRenders: () => activeRenders, queueDepth: () => queueDepth, workerStates: () => workerStates})
@@ -172,7 +172,7 @@ describe('worker metrics', () => {
     const output = metrics.render()
 
     expect(output).toContain('hydrate_workers{state="idle"} 2')
-    expect(output).toContain('hydrate_workers{state="failed"} 0')
+    expect(output).toContain('hydrate_workers{state="busy"} 0')
     expect(output).toContain('hydrate_worker_restarts_total{reason="timeout"} 1')
     expect(output).toContain('hydrate_worker_restarts_total{reason="crash"} 0')
 

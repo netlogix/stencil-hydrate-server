@@ -90,6 +90,10 @@ describe('hydrateServerOutputTarget', () => {
     expect(indexContent).toContain("require('worker_threads')")
     expect(indexContent).toContain('createServer({workerScript: __filename})')
     expect(indexContent).toContain('runWorker(renderToString)')
+    // a worker that cannot be started, before or after listening, ends the process
+    expect(indexContent).toContain("server.on('error', exit)")
+    expect(indexContent).toContain('}, exit)')
+    expect(indexContent).toContain('process.exit(1)')
     expect(indexContent.indexOf("require('./hydrate-app.js')")).toBeGreaterThan(indexContent.indexOf('} else {'))
     expect(indexContent).not.toContain('HYDRATE_EXCLUDE_COMPONENTS')
 

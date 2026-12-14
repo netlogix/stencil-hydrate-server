@@ -10923,12 +10923,17 @@ if (isMainThread) {
     const {createServer} = require('./server.js');
     const PORT = process.env.PORT || 80;
 
+    // A render worker that cannot be started, or a port that cannot be bound, ends the process,
+    // so that the container gets restarted.
+    const exit = (error) => {
+        console.error(error);
+        process.exit(1);
+    };
+
     createServer({workerScript: __filename}).then((server) => {
-        server.listen(PORT, (error) => {
-            if (error) throw error;
-            console.log('Hydrate server listening on', PORT);
-        });
-    });
+        server.on('error', exit);
+        server.listen(PORT, () => console.log('Hydrate server listening on', PORT));
+    }, exit);
 } else {
     const {runWorker} = require('./server.js');
     const {renderToString} = require('./hydrate-app.js');

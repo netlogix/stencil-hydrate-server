@@ -70,7 +70,7 @@ const isUsable = (value, minimum) => typeof value === "number" && Number.isFinit
 const resolveServerOptions = (options = {}, env = process.env, memoryLimit) => {
   const warnings = [];
   const resolved = { ...DEFAULT_SERVER_OPTIONS };
-  const heapLimitGiven = options.workerMaxHeapMb !== void 0 || (env[ENV_VARIABLE_NAMES.workerMaxHeapMb] ?? "").trim() !== "";
+  const heapLimitGiven = isUsable(options.workerMaxHeapMb, MINIMUM_VALUES.workerMaxHeapMb) || options.workerMaxHeapMb === void 0 && isUsable(Number(env[ENV_VARIABLE_NAMES.workerMaxHeapMb] || NaN), MINIMUM_VALUES.workerMaxHeapMb);
   for (const name of OPTION_NAMES) {
     const minimum = MINIMUM_VALUES[name];
     const envName = ENV_VARIABLE_NAMES[name];
@@ -269,9 +269,10 @@ const createSemaphore = ({ maxConcurrency, maxQueue, queueWaitTimeout }) => {
 var __defProp = Object.defineProperty;
 var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
 var __publicField = (obj, key, value) => __defNormalProp(obj, key + "" , value);
-const WORKER_STATES = ["starting", "idle", "busy", "failed"];
+const WORKER_STATES = ["starting", "idle", "busy"];
 const RESTART_REASONS = ["timeout", "max_renders", "crash", "startup_failure"];
 const MAX_STARTUP_FAILURES = 3;
+const STARTUP_TIMEOUT_MS = 3e4;
 class WorkerRenderError extends Error {
   constructor(reason, message) {
     super(message);
@@ -280,7 +281,8 @@ class WorkerRenderError extends Error {
   }
 }
 const createWorkerPool = (options) => {
-  const { workerScript, size, maxRenders, maxHeapMb, hardTimeout, config, onRestart } = options;
+  const { workerScript, size, maxRenders, maxHeapMb, hardTimeout, config, onRestart, onGiveUp } = options;
+  const startupTimeout = options.startupTimeout ?? STARTUP_TIMEOUT_MS;
   const slots = Array.from({ length: size }, () => ({
     state: "starting",
     renders: 0,
@@ -292,7 +294,7 @@ const createWorkerPool = (options) => {
   let resolveReady = () => void 0;
   const ready = new Promise((resolve) => resolveReady = resolve);
   const checkReady = () => {
-    if (slots.every((slot) => slot.state === "idle" || slot.state === "failed")) {
+    if (slots.every((slot) => slot.state === "idle")) {
       resolveReady();
     }
   };
@@ -314,8 +316,10 @@ const createWorkerPool = (options) => {
     });
     slot.worker = worker;
     let dead = false;
+    const startupTimer = setTimeout(() => void worker.terminate(), startupTimeout);
     worker.on("message", (message) => {
       if (message.type === "ready") {
+        clearTimeout(startupTimer);
         slot.startupFailures = 0;
         becomeIdle(slot);
         checkReady();
@@ -330,6 +334,7 @@ const createWorkerPool = (options) => {
         return;
       }
       dead = true;
+      clearTimeout(startupTimer);
       slot.worker = void 0;
       handleDeath(slot, error);
     };
@@ -355,9 +360,11 @@ const createWorkerPool = (options) => {
       slot.startupFailures++;
       onRestart?.("startup_failure", error?.message);
       if (slot.startupFailures >= MAX_STARTUP_FAILURES) {
-        slot.state = "failed";
-        slot.onIdle = void 0;
-        checkReady();
+        onGiveUp(
+          new Error(
+            `render worker failed to start ${MAX_STARTUP_FAILURES} times in a row: ${error?.message ?? "worker exited"}`
+          )
+        );
         return;
       }
     } else {
@@ -419,9 +426,6 @@ const createWorkerPool = (options) => {
   return {
     ready,
     run,
-    get healthy() {
-      return slots.some((slot) => slot.state !== "failed");
-    },
     states: () => {
       const counts = Object.fromEntries(WORKER_STATES.map((state) => [state, 0]));
       for (const slot of slots) {
@@ -539,7 +543,11 @@ const createMetrics = ({ activeRenders, queueDepth, workerStates }) => {
     GC_DURATION_BUCKETS
   );
   const collectables = [
-    createGauge("hydrate_renders_active", "Renders currently in progress.", activeRenders),
+    createGauge(
+      "hydrate_renders_active",
+      "Render slots currently held: renders in progress and slots waiting for a replacement worker.",
+      activeRenders
+    ),
     createGauge("hydrate_queue_depth", "Requests currently waiting for a render slot.", queueDepth),
     createLabelledGauge("hydrate_workers", "Render workers by state.", "state", () => {
       const states = workerStates();
@@ -691,7 +699,7 @@ const runWorker = (renderToString) => {
   port.postMessage({ type: "ready" });
 };
 
-const HARD_TIMEOUT_GRACE_MS = 250;
+const HARD_TIMEOUT_GRACE_MS = 1e3;
 const logfmt = function(data, prefix = "") {
   const line = [];
   for (const key in data) {
@@ -747,18 +755,26 @@ const parsePayload = (rawBody) => {
   }
   return payload;
 };
-const createServer = async ({ workerScript, ...serverOptions }) => {
+const createServer = async ({
+  workerScript,
+  workerStartupTimeout,
+  ...serverOptions
+}) => {
   const { options, warnings } = resolveServerOptions(serverOptions, process.env, detectMemoryLimit());
   for (const warning of warnings) {
     console.log(logfmt({ time: (/* @__PURE__ */ new Date()).toJSON(), level: "warn", message: warning }));
   }
   const semaphore = createSemaphore(options);
+  let started = false;
+  let failStartup = () => void 0;
+  const startupFailed = new Promise((_, reject) => failStartup = reject);
   const pool = createWorkerPool({
     workerScript,
     size: options.maxConcurrency,
     maxRenders: options.workerMaxRenders,
     maxHeapMb: options.workerMaxHeapMb,
     hardTimeout: options.hydrateTimeout + HARD_TIMEOUT_GRACE_MS,
+    startupTimeout: workerStartupTimeout,
     config: {
       hydrateTimeout: options.hydrateTimeout,
       excludeComponents: options.excludeComponents,
@@ -775,6 +791,14 @@ const createServer = async ({ workerScript, ...serverOptions }) => {
           error
         })
       );
+    },
+    onGiveUp: (error) => {
+      console.log(logfmt({ time: (/* @__PURE__ */ new Date()).toJSON(), level: "error", message: "Giving up", error: error.message }));
+      if (started) {
+        server.emit("error", error);
+      } else {
+        failStartup(error);
+      }
     }
   });
   const maxAdmitted = options.maxConcurrency + options.maxQueue;
@@ -786,8 +810,8 @@ const createServer = async ({ workerScript, ...serverOptions }) => {
   });
   const server = http__namespace.createServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/healthz") {
-      response.statusCode = pool.healthy ? 200 : 503;
-      response.write(pool.healthy ? "ok" : "no render worker");
+      response.statusCode = 200;
+      response.write("ok");
       response.end();
       return;
     }
@@ -931,11 +955,11 @@ const createServer = async ({ workerScript, ...serverOptions }) => {
         renderAttempted = true;
         renderOutcome = await pool.run({ body, url, labels, settings }, () => slot.release());
       } catch (error) {
+        renderMs = Date.now() - renderStartedAt;
+        metrics.observeRenderDuration(renderMs / 1e3);
         if (!(error instanceof WorkerRenderError) || error.reason !== "timeout") {
           throw error;
         }
-        renderMs = Date.now() - renderStartedAt;
-        metrics.observeRenderDuration(renderMs / 1e3);
         outcome = "timeout";
         console.log(
           logfmt({
@@ -1028,7 +1052,14 @@ const createServer = async ({ workerScript, ...serverOptions }) => {
     metrics.close();
     void pool.close();
   });
-  await pool.ready;
+  try {
+    await Promise.race([pool.ready, startupFailed]);
+  } catch (error) {
+    metrics.close();
+    await pool.close();
+    throw error;
+  }
+  started = true;
   return server;
 };
 

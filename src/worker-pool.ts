@@ -2,7 +2,7 @@ import {Worker} from 'worker_threads'
 import type {RenderConfig, RenderJob, RenderOutcome} from './render'
 import type {RenderRequestMessage, WorkerData, WorkerMessage} from './worker'
 
-export const WORKER_STATES = ['starting', 'idle', 'busy', 'failed'] as const
+export const WORKER_STATES = ['starting', 'idle', 'busy'] as const
 export type WorkerState = (typeof WORKER_STATES)[number]
 
 export const RESTART_REASONS = ['timeout', 'max_renders', 'crash', 'startup_failure'] as const
@@ -10,6 +10,9 @@ export type RestartReason = (typeof RESTART_REASONS)[number]
 
 /** A worker that fails to start this many times in a row is given up on. */
 export const MAX_STARTUP_FAILURES = 3
+
+/** A worker that has not loaded the hydrate app after this many milliseconds failed to start. */
+export const STARTUP_TIMEOUT_MS = 30_000
 
 /**
  * A render that did not produce an outcome: the worker died (`crash`), was stopped because it ran
@@ -34,8 +37,16 @@ export interface WorkerPoolOptions {
   maxHeapMb: number
   /** Milliseconds after which a render is stopped by terminating its worker. */
   hardTimeout: number
+  /** Milliseconds a worker may take to load the hydrate app, `STARTUP_TIMEOUT_MS` by default. */
+  startupTimeout?: number
   config: RenderConfig
   onRestart?: (reason: RestartReason, error?: string) => void
+  /**
+   * Called once a worker failed to start `MAX_STARTUP_FAILURES` times in a row. The pool cannot
+   * render at full capacity anymore and does not try again: the process is meant to exit, so that
+   * the container is restarted.
+   */
+  onGiveUp: (error: Error) => void
 }
 
 interface Job {
@@ -58,16 +69,14 @@ interface Slot {
 }
 
 export interface WorkerPool {
-  /** Resolves once every worker has loaded the hydrate app or has been given up on. */
+  /** Resolves once every worker has loaded the hydrate app, never if one is given up on. */
   ready: Promise<void>
   /**
    * Runs a render on an idle worker. `onIdle` is called once that worker, or its replacement, can
    * take the next render, which is later than the render settles when the worker is replaced. It
-   * is never called for a worker that is given up on.
+   * is never called once that worker is given up on.
    */
   run: (job: RenderJob, onIdle: () => void) => Promise<RenderOutcome>
-  /** False once every worker has been given up on, so that the server cannot render anymore. */
-  readonly healthy: boolean
   states: () => Record<WorkerState, number>
   close: () => Promise<void>
 }
@@ -77,7 +86,8 @@ export interface WorkerPool {
  * CPU bound work runs off the main thread, which stays free to answer `/healthz` and `/metrics`.
  */
 export const createWorkerPool = (options: WorkerPoolOptions): WorkerPool => {
-  const {workerScript, size, maxRenders, maxHeapMb, hardTimeout, config, onRestart} = options
+  const {workerScript, size, maxRenders, maxHeapMb, hardTimeout, config, onRestart, onGiveUp} = options
+  const startupTimeout = options.startupTimeout ?? STARTUP_TIMEOUT_MS
   const slots: Slot[] = Array.from({length: size}, () => ({
     state: 'starting',
     renders: 0,
@@ -90,7 +100,7 @@ export const createWorkerPool = (options: WorkerPoolOptions): WorkerPool => {
   const ready = new Promise<void>(resolve => (resolveReady = resolve))
 
   const checkReady = () => {
-    if (slots.every(slot => slot.state === 'idle' || slot.state === 'failed')) {
+    if (slots.every(slot => slot.state === 'idle')) {
       resolveReady()
     }
   }
@@ -116,9 +126,12 @@ export const createWorkerPool = (options: WorkerPoolOptions): WorkerPool => {
     })
     slot.worker = worker
     let dead = false
+    // a worker that hangs while loading would otherwise keep its slot starting forever
+    const startupTimer = setTimeout(() => void worker.terminate(), startupTimeout)
 
     worker.on('message', (message: WorkerMessage) => {
       if (message.type === 'ready') {
+        clearTimeout(startupTimer)
         slot.startupFailures = 0
         becomeIdle(slot)
         checkReady()
@@ -136,6 +149,7 @@ export const createWorkerPool = (options: WorkerPoolOptions): WorkerPool => {
         return
       }
       dead = true
+      clearTimeout(startupTimer)
       slot.worker = undefined
       handleDeath(slot, error)
     }
@@ -168,9 +182,11 @@ export const createWorkerPool = (options: WorkerPoolOptions): WorkerPool => {
       onRestart?.('startup_failure', error?.message)
 
       if (slot.startupFailures >= MAX_STARTUP_FAILURES) {
-        slot.state = 'failed'
-        slot.onIdle = undefined
-        checkReady()
+        onGiveUp(
+          new Error(
+            `render worker failed to start ${MAX_STARTUP_FAILURES} times in a row: ${error?.message ?? 'worker exited'}`
+          )
+        )
         return
       }
     } else {
@@ -250,9 +266,6 @@ export const createWorkerPool = (options: WorkerPoolOptions): WorkerPool => {
   return {
     ready,
     run,
-    get healthy() {
-      return slots.some(slot => slot.state !== 'failed')
-    },
     states: () => {
       const counts = Object.fromEntries(WORKER_STATES.map(state => [state, 0])) as Record<WorkerState, number>
       for (const slot of slots) {

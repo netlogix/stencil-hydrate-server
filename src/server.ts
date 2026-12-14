@@ -11,13 +11,16 @@ export {runWorker} from './worker'
 export interface CreateServerOptions extends ServerOptions {
   /** Script every render worker runs: it loads the hydrate app and calls `runWorker`. */
   workerScript: string
+  /** Milliseconds a worker may take to load the hydrate app, 30 s by default. */
+  workerStartupTimeout?: number
 }
 
 /**
  * Grace on top of the hydrate timeout before a render that never yields is stopped by terminating
- * its worker. Stencil's own timeout normally ends a render first and needs a moment to report it.
+ * its worker. Stencil's timeout only covers hydration: serializing the document and cutting out
+ * the fragment come after it, and take up to about a second for a 2 MB document with 1 CPU.
  */
-export const HARD_TIMEOUT_GRACE_MS = 250
+export const HARD_TIMEOUT_GRACE_MS = 1000
 
 /**
  * Based on https://github.com/csquared/node-logfmt/blob/master/lib/stringify.js with additions for nested objects
@@ -123,8 +126,15 @@ const parsePayload = (rawBody: Buffer): RenderRequest | null => {
 /**
  * Starts the render workers and resolves with the HTTP server once they have loaded the hydrate
  * app, so that the server only starts listening when it can render.
+ *
+ * Rejects when a worker cannot be started, and emits `error` on the server when that happens
+ * later: the process should exit then, so that the container gets restarted.
  */
-export const createServer = async ({workerScript, ...serverOptions}: CreateServerOptions): Promise<http.Server> => {
+export const createServer = async ({
+  workerScript,
+  workerStartupTimeout,
+  ...serverOptions
+}: CreateServerOptions): Promise<http.Server> => {
   const {options, warnings} = resolveServerOptions(serverOptions, process.env, detectMemoryLimit())
 
   for (const warning of warnings) {
@@ -132,12 +142,16 @@ export const createServer = async ({workerScript, ...serverOptions}: CreateServe
   }
 
   const semaphore = createSemaphore(options)
+  let started = false
+  let failStartup: (error: Error) => void = () => undefined
+  const startupFailed = new Promise<never>((_, reject) => (failStartup = reject))
   const pool = createWorkerPool({
     workerScript,
     size: options.maxConcurrency,
     maxRenders: options.workerMaxRenders,
     maxHeapMb: options.workerMaxHeapMb,
     hardTimeout: options.hydrateTimeout + HARD_TIMEOUT_GRACE_MS,
+    startupTimeout: workerStartupTimeout,
     config: {
       hydrateTimeout: options.hydrateTimeout,
       excludeComponents: options.excludeComponents,
@@ -154,6 +168,14 @@ export const createServer = async ({workerScript, ...serverOptions}: CreateServe
           error: error
         })
       )
+    },
+    onGiveUp: error => {
+      console.log(logfmt({time: new Date().toJSON(), level: 'error', message: 'Giving up', error: error.message}))
+      if (started) {
+        server.emit('error', error)
+      } else {
+        failStartup(error)
+      }
     }
   })
   // Bodies are buffered before a request reaches the queue, so the queue alone does not bound
@@ -168,10 +190,10 @@ export const createServer = async ({workerScript, ...serverOptions}: CreateServe
 
   const server = http.createServer(async (request, response) => {
     if (request.method === 'GET' && request.url === '/healthz') {
-      // Only unhealthy once no worker can be started anymore: a restart of the container is then
-      // the only way out. Busy or restarting workers are no reason to fail a liveness probe.
-      response.statusCode = pool.healthy ? 200 : 503
-      response.write(pool.healthy ? 'ok' : 'no render worker')
+      // Busy or restarting workers are no reason to fail a liveness probe. A worker that cannot be
+      // started anymore ends the process instead, see onGiveUp.
+      response.statusCode = 200
+      response.write('ok')
       response.end()
       return
     }
@@ -338,12 +360,13 @@ export const createServer = async ({workerScript, ...serverOptions}: CreateServe
         // replacement starts, so a granted slot never waits on a worker outside the queue budget.
         renderOutcome = await pool.run({body, url, labels, settings}, () => slot.release())
       } catch (error) {
+        renderMs = Date.now() - renderStartedAt
+        metrics.observeRenderDuration(renderMs / 1000)
+
         if (!(error instanceof WorkerRenderError) || error.reason !== 'timeout') {
           throw error
         }
 
-        renderMs = Date.now() - renderStartedAt
-        metrics.observeRenderDuration(renderMs / 1000)
         outcome = 'timeout'
         console.log(
           logfmt({
@@ -446,7 +469,15 @@ export const createServer = async ({workerScript, ...serverOptions}: CreateServe
     void pool.close()
   })
 
-  await pool.ready
+  try {
+    await Promise.race([pool.ready, startupFailed])
+  } catch (error) {
+    metrics.close()
+    await pool.close()
+    throw error
+  }
+
+  started = true
 
   return server
 }

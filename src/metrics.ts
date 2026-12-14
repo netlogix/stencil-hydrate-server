@@ -175,7 +175,11 @@ export const createMetrics = ({activeRenders, queueDepth, workerStates}: MetricS
   )
 
   const collectables: Collectable[] = [
-    createGauge('hydrate_renders_active', 'Renders currently in progress.', activeRenders),
+    createGauge(
+      'hydrate_renders_active',
+      'Render slots currently held: renders in progress and slots waiting for a replacement worker.',
+      activeRenders
+    ),
     createGauge('hydrate_queue_depth', 'Requests currently waiting for a render slot.', queueDepth),
     createLabelledGauge('hydrate_workers', 'Render workers by state.', 'state', () => {
       const states = workerStates()

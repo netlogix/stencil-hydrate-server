@@ -12,6 +12,8 @@ import {MAX_STARTUP_FAILURES} from './worker-pool'
 
 /** Configures the fake `renderToString` of `test/fake-worker.ts`. */
 interface FakeBehavior {
+  /** What a worker started with this behavior does while loading. */
+  startup?: 'ok' | 'throw' | 'hang'
   mode?: 'result' | 'echo' | 'block' | 'sleep' | 'spin' | 'throw' | 'exit' | 'oom'
   ms?: number
   html?: string
@@ -34,7 +36,6 @@ let behaviorFile: string
 
 /** Changes what the fake `renderToString` does, also for workers started later. */
 const setBehavior = (behavior: FakeBehavior) => writeFileSync(behaviorFile, JSON.stringify(behavior))
-const failingWorkerScript = resolve(__dirname, '../test/failing-worker.cjs')
 
 // A worker does not go through Vitest's transform, so the fake worker is bundled up front: it runs
 // the real `runWorker` and render pipeline around a fake `renderToString`.
@@ -92,10 +93,10 @@ const recordRenders = () => {
 
 type Renders = ReturnType<typeof recordRenders>
 
-const startServer = async (behavior: FakeBehavior = {}, options: ServerOptions = {}, script: string = workerScript) => {
+const startServer = async (behavior: FakeBehavior = {}, options: ServerOptions = {}) => {
   setBehavior(behavior)
   const renders = recordRenders()
-  const server = await createServer({workerScript: script, ...options})
+  const server = await createServer({workerScript, ...options})
   // Bind to the address the tests connect to: with the default dual stack bind, another local process
   // listening on 127.0.0.1 with the same port would receive the requests instead.
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -810,20 +811,37 @@ describe('createServer render workers', () => {
     20_000
   )
 
-  it('answers /healthz with 503 once no worker can be started anymore', async () => {
-    const {server, baseUrl, renders} = await startServer({}, {maxConcurrency: 2}, failingWorkerScript)
+  it('rejects once a worker failed to start too often in a row', async () => {
+    setBehavior({startup: 'throw'})
+
+    await expect(createServer({workerScript, maxConcurrency: 2})).rejects.toThrow(
+      `failed to start ${MAX_STARTUP_FAILURES} times in a row: broken bundle`
+    )
+    expect(
+      consoleLogSpy.mock.calls.filter(([line]: string[]) => line.includes('reason=startup_failure')).length
+    ).toBeGreaterThanOrEqual(MAX_STARTUP_FAILURES)
+  })
+
+  it('counts a worker that hangs while loading as a failed start', async () => {
+    setBehavior({startup: 'hang'})
+
+    await expect(createServer({workerScript, maxConcurrency: 1, workerStartupTimeout: 200})).rejects.toThrow(
+      `failed to start ${MAX_STARTUP_FAILURES} times in a row`
+    )
+  })
+
+  it('emits error on the server once a replacement worker cannot be started anymore', async () => {
+    const {server, baseUrl, renders} = await startServer({}, {maxConcurrency: 1, workerMaxRenders: 1})
 
     try {
-      const health = await fetch(`${baseUrl}/healthz`)
+      const giveUp = new Promise<Error>(resolve => server.once('error', resolve))
+      setBehavior({startup: 'throw'})
 
-      expect(health.status).toBe(503)
-      expect(await health.text()).toBe('no render worker')
-      const metricsBody = await metricsOf(baseUrl)
-      expect(metricsBody).toContain('hydrate_workers{state="failed"} 2')
-      expect(metricsBody).toContain(
-        `hydrate_worker_restarts_total{reason="startup_failure"} ${2 * MAX_STARTUP_FAILURES}`
-      )
-      expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('broken bundle'))
+      // the worker is replaced after this render, and its replacement fails to start
+      expect((await postPage(baseUrl)).status).toBe(200)
+
+      expect((await giveUp).message).toContain(`failed to start ${MAX_STARTUP_FAILURES} times in a row`)
+      expect((await fetch(`${baseUrl}/healthz`)).status).toBe(200)
     } finally {
       await stopServer(server, renders)
     }
