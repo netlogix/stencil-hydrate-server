@@ -10888,8 +10888,14 @@ function commonjs(options = {}) {
 const hydrateServerOutputTarget = (outputTarget) => ({
   type: "custom",
   name: "nlx-hydrate-server",
+  // An error thrown here is reported by Stencil as a build error, unlike one in the generator.
   validate(config) {
-    return;
+    const { excludeComponents } = outputTarget;
+    if (excludeComponents !== void 0 && !(Array.isArray(excludeComponents) && excludeComponents.every((tag) => typeof tag === "string"))) {
+      throw new Error(
+        `nlx-hydrate-server: "excludeComponents" must be an array of strings, got ${JSON.stringify(excludeComponents)}`
+      );
+    }
   },
   async generator(config, compilerCtx, buildCtx) {
     if ((buildCtx.hydrateAppFilePath || "").length === 0) {

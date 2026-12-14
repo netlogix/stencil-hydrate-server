@@ -129,7 +129,8 @@ export const resolveServerOptions = (
 
   if (excludeComponents !== undefined) {
     if (Array.isArray(excludeComponents) && excludeComponents.every(tag => typeof tag === 'string')) {
-      resolved.excludeComponents = excludeComponents
+      // a copy, since Stencil reads the list on every render and the caller may change theirs
+      resolved.excludeComponents = [...excludeComponents]
     } else {
       warnings.push(
         `option "excludeComponents" must be an array of strings, got ${JSON.stringify(excludeComponents)}; using []`

@@ -31,6 +31,22 @@ describe('hydrateServerOutputTarget', () => {
     mocks.rollup.mockReset()
   })
 
+  it.each([
+    ['a string', 'my-wrapper'],
+    ['a list with a non-string', ['my-button', 1]]
+  ])('rejects excludeComponents that is %s', (_case, excludeComponents) => {
+    const outputTarget = hydrateServerOutputTarget({dir: '/project/dist-server', excludeComponents})
+
+    expect(() => outputTarget.validate!({} as any, [])).toThrow('excludeComponents')
+  })
+
+  it('accepts a list of strings or no excludeComponents', () => {
+    expect(() =>
+      hydrateServerOutputTarget({dir: '/d', excludeComponents: ['my-button']}).validate!({} as any, [])
+    ).not.toThrow()
+    expect(() => hydrateServerOutputTarget({dir: '/d'}).validate!({} as any, [])).not.toThrow()
+  })
+
   it('no-ops when buildCtx.hydrateAppFilePath is empty', async () => {
     const outputTarget = hydrateServerOutputTarget({dir: '/project/dist-server'})
     const buildCtx: any = {hydrateAppFilePath: '', config: {cacheDir: '/project/.cache', rootDir: '/project'}}

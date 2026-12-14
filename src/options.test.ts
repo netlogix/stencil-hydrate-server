@@ -85,6 +85,15 @@ describe('resolveServerOptions', () => {
     expect(warnings).toEqual([expect.stringContaining('excludeComponents')])
   })
 
+  it('copies explicitly excluded components', () => {
+    const excludeComponents = ['my-button']
+    const {options} = resolveServerOptions({excludeComponents}, {})
+
+    excludeComponents.push('my-wrapper')
+
+    expect(options.excludeComponents).toEqual(['my-button'])
+  })
+
   it('lets explicit options win over the environment', () => {
     const {options} = resolveServerOptions({maxConcurrency: 2}, {[ENV_VARIABLE_NAMES.maxConcurrency]: '9'})
 

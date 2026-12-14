@@ -88,7 +88,7 @@ const resolveServerOptions = (options = {}, env = process.env) => {
   const excludeComponentsFromEnv = env[ENV_VARIABLE_NAMES.excludeComponents];
   if (excludeComponents !== void 0) {
     if (Array.isArray(excludeComponents) && excludeComponents.every((tag) => typeof tag === "string")) {
-      resolved.excludeComponents = excludeComponents;
+      resolved.excludeComponents = [...excludeComponents];
     } else {
       warnings.push(
         `option "excludeComponents" must be an array of strings, got ${JSON.stringify(excludeComponents)}; using []`
