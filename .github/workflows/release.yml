@@ -1,0 +1,103 @@
+name: Create release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: Netlogix Release Bot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Create GitHub App token
+        uses: actions/create-github-app-token@v3
+        id: release-bot-app-token
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: 'package-lock.json'
+
+      # @semantic-release/npm runs `npm version`, whose lifecycle script builds dist/
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Semantic Release
+        uses: cycjimmy/semantic-release-action@v8
+        id: semantic
+        with:
+          extra_plugins: |
+            @semantic-release/changelog
+            @semantic-release/git
+        env:
+          GITHUB_TOKEN: ${{ steps.release-bot-app-token.outputs.token }}
+
+  sync-to-develop:
+    needs: release
+    runs-on: ubuntu-latest
+    environment: Netlogix Release Bot
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub App token
+        uses: actions/create-github-app-token@v3
+        id: release-bot-app-token
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+
+      - name: Checkout (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ steps.release-bot-app-token.outputs.token }}
+
+      - name: Fetch branches (heads only, no tags; avoid ambiguous refs)
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --prune origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/develop:refs/remotes/origin/develop
+
+      - name: Sync package.json, package-lock.json & CHANGELOG.md from main to develop
+        id: sync
+        run: |
+          set -euo pipefail
+          FILES="package.json package-lock.json CHANGELOG.md"
+
+          git config user.email "websolutions@netlogix.de"
+          git config user.name "netlogix-bot"
+
+          if git diff --quiet refs/remotes/origin/develop..refs/remotes/origin/main -- $FILES; then
+            echo "nothing_to_sync=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git checkout -B develop refs/remotes/origin/develop
+          git checkout refs/remotes/origin/main -- $FILES
+          git add $FILES
+          git commit -m "[release-sync] chore: sync package.json, package-lock.json & CHANGELOG.md from main to develop [skip ci]" || {
+            echo "nothing_to_sync=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          git push origin HEAD:develop
+          echo "nothing_to_sync=false" >> "$GITHUB_OUTPUT"
+
+      - name: Done
+        if: steps.sync.outputs.nothing_to_sync == 'true'
+        run: echo "Nothing to sync (package.json/package-lock.json/CHANGELOG.md identical)."
