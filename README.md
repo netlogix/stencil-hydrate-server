@@ -242,6 +242,13 @@ out of memory, so rising GC pause time is the earliest warning available:
 rate(nodejs_gc_duration_seconds_sum[1m]) > 0.2
 ```
 
+## Releasing
+
+Work happens on `develop`; merging `develop` into `main` releases. semantic-release picks the
+version from the commit types (`fix:` → patch, `feat:` → minor, a `BREAKING CHANGE:` line in
+the commit body → major), updates `package.json` and `CHANGELOG.md`, tags and creates the GitHub
+release, which in turn publishes to npm. Do not change `version` in `package.json` by hand.
+
 ## License
 
 This package is licensed under the MIT license.
